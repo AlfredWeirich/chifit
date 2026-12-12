@@ -1,0 +1,26 @@
+[package]
+name = "chifit"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Your Name <you@example.com>"]
+description = "Zero-cost, stack-allocated non-linear least squares curve fitting (Levenberg-Marquardt) with optional weighted least squares and covariance statistics."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AlfredWeirich/chifit"
+documentation = "https://docs.rs/chifit"
+readme = "README.md"
+keywords = ["curve-fitting", "least-squares", "levenberg-marquardt", "optimization", "statistics"]
+categories = ["science", "mathematics", "algorithms"]
+exclude = [".github/*", "assets/*"]
+
+[dependencies]
+levenberg-marquardt = "0.14"
+nalgebra = "0.33"
+
+[dev-dependencies]
+cartesius = "0.2"
+rand = "0.8"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
