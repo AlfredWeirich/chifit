@@ -1,6 +1,6 @@
 # chifit
 
-![Optical Fiber Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/main/assets/Optical.png)
+![Optical Fiber Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/master/assets/Optical.png)
 
 [![Crates.io](https://img.shields.io/crates/v/chifit.svg)](https://crates.io/crates/chifit)
 [![Docs.rs](https://docs.rs/chifit/badge.svg)](https://docs.rs/chifit)
