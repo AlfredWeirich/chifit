@@ -1,6 +1,6 @@
 [package]
 name = "chifit"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Your Name <you@example.com>"]
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/chifit"
 readme = "README.md"
 keywords = ["curve-fitting", "least-squares", "levenberg-marquardt", "optimization", "statistics"]
 categories = ["science", "mathematics", "algorithms"]
-exclude = [".github/*", "assets/*"]
+exclude = [".github/*", "assets/*", "target/*"]
 
 [dependencies]
 levenberg-marquardt = "0.14"
