@@ -94,33 +94,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Auswertungen: {}\n", report.number_of_evaluations);
 
     let p = result.params();
-    if let Ok(stats) = result.fit_statistics() {
-        println!(
-            "Reduziertes Chi^2: {:.4} (dof = {}, Idealwert ≈ 1.0)\n",
-            stats.reduced_chi_squared, stats.dof
-        );
-        println!(
-            "Anfangsaktivität N0 : {:8.2} ± {:6.2}  (Erwartet: {:.2})",
-            p[0], stats.std_errors[0], true_n0
-        );
-        println!(
-            "Zerfallskonstante λ : {:8.5} ± {:6.5}  (Erwartet: {:.5})",
-            p[1], stats.std_errors[1], true_lambda
-        );
-        println!(
-            "Hintergrund B       : {:8.2} ± {:6.2}  (Erwartet: {:.2})",
-            p[2], stats.std_errors[2], true_bg
-        );
+    let stats = result.fit_statistics()?;
+    println!(
+        "Reduziertes Chi^2: {:.4} (dof = {}, Idealwert ≈ 1.0)\n",
+        stats.reduced_chi_squared, stats.dof
+    );
+    println!(
+        "Anfangsaktivität N0 : {:8.2} ± {:6.2}  (Erwartet: {:.2})",
+        p[0], stats.std_errors[0], true_n0
+    );
+    println!(
+        "Zerfallskonstante λ : {:8.5} ± {:6.5}  (Erwartet: {:.5})",
+        p[1], stats.std_errors[1], true_lambda
+    );
+    println!(
+        "Hintergrund B       : {:8.2} ± {:6.2}  (Erwartet: {:.2})",
+        p[2], stats.std_errors[2], true_bg
+    );
 
-        // Gaußsche Fehlerfortpflanzung für t_1/2 = ln(2) / lambda:
-        // sigma(t_1/2) = t_1/2 * (sigma(lambda) / lambda)
-        let half_life = std::f64::consts::LN_2 / p[1];
-        let half_life_err = half_life * (stats.std_errors[1] / p[1]);
-        println!(
-            "\nHalbwertszeit t_1/2 : {:8.3} ± {:6.3} min (Erwartet: 10.000 min)",
-            half_life, half_life_err
-        );
-    }
+    // Gaußsche Fehlerfortpflanzung für t_1/2 = ln(2) / lambda:
+    // sigma(t_1/2) = t_1/2 * (sigma(lambda) / lambda)
+    let half_life = std::f64::consts::LN_2 / p[1];
+    let half_life_err = half_life * (stats.std_errors[1] / p[1]);
+    println!(
+        "\nHalbwertszeit t_1/2 : {:8.3} ± {:6.3} min (Erwartet: 10.000 min)",
+        half_life, half_life_err
+    );
 
     // --------------------------------------------------------
     // 4. Anwendung von `result.inv_sigmas()`: Ausreißer & Pull-Residuen prüfen

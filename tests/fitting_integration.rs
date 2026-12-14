@@ -443,3 +443,55 @@ fn error_propagation_via_question_mark_in_std_error_and_fit_error() {
         }))
     );
 }
+
+#[test]
+fn optical_fiber_fit_with_brent_find_min_and_find_max() -> Result<(), FitError> {
+    struct OpticalFiber;
+
+    impl FitModel<f64, 6> for OpticalFiber {
+        fn eval(&self, x: &f64, p: &SVector<f64, 6>) -> f64 {
+            let (r_coeff, m, c, amp, mu, sigma) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+            r_coeff / x.powi(4) + m * x + c + amp * (-0.5 * ((x - mu) / sigma).powi(2)).exp()
+        }
+    }
+
+    let true_p = SVector::from([0.4, 1.5, 0.2, 3.0, 1.38, 0.05]);
+    let x_vals: Vec<f64> = (0..120).map(|i| 0.8 + i as f64 * 0.01).collect();
+    let y_vals: Vec<f64> = x_vals
+        .iter()
+        .map(|&x| OpticalFiber.eval(&x, &true_p))
+        .collect();
+
+    let problem = GenericFitProblem::new(
+        OpticalFiber,
+        x_vals,
+        DVector::from_vec(y_vals),
+        [0.5, 0.5, 0.0, 1.0, 1.4, 0.1],
+    )?;
+
+    let (result, report) = LevenbergMarquardt::new()
+        .with_xtol(1e-12)
+        .with_patience(100)
+        .minimize(problem);
+    assert!(report.termination.was_successful());
+
+    // Mit nur 50 Gitterpunkten (Raster ~0.012 µm) findet Brent das Transmissionsfenster
+    // und den OH-Peak weit genauer als das Gitterraster.
+    let (win_x, win_y) = result
+        .find_min(1.4, 2.0, 50)
+        .expect("transmission window minimum must exist");
+    // Numerische Ableitung am Minimum muss ~0 sein: |f'(win_x)| < 1e-6
+    let h = 1e-6;
+    let deriv_min = (result.predict(&(win_x + h)) - result.predict(&(win_x - h))) / (2.0 * h);
+    assert!(deriv_min.abs() < 1e-6, "deriv at min = {deriv_min}");
+    assert!((win_y - result.predict(&win_x)).abs() < 1e-12);
+
+    let (peak_x, peak_y) = result
+        .find_max(1.2, 1.5, 50)
+        .expect("OH absorption peak maximum must exist");
+    let deriv_max = (result.predict(&(peak_x + h)) - result.predict(&(peak_x - h))) / (2.0 * h);
+    assert!(deriv_max.abs() < 1e-5, "deriv at max = {deriv_max}");
+    assert!((peak_x - 1.38).abs() < 1e-2);
+    assert!((peak_y - result.predict(&peak_x)).abs() < 1e-12);
+    Ok(())
+}

@@ -15,6 +15,8 @@ A generic, zero-cost **Levenberg-Marquardt** non-linear least squares curve-fitt
 - **Zero-Cost Weighting (WLS)**: Uses a typestate strategy (`Unweighted` vs. `Weighted`). `Unweighted` is a Zero-Sized Type (0 bytes) whose scaling methods compile away completely—no branches or redundant multiplications in the solver hot loop.
 - **Automatic or Analytical Jacobians**: Implement only `FitModel::eval` to get central finite-difference derivatives out of the box, or override `FitModel::jacobian_row` for maximum speed and precision.
 - **Built-in Fit Statistics**: Compute the parameter covariance matrix **C**, 1σ standard errors, and reduced chi-squared (χ<sup>2</sup><sub>ν</sub>) at the optimum via stack-allocated Cholesky decomposition.
+- **Precise 1D Extremum Search (`find_min` / `find_max`)**: Locate global minima and maxima on `[start, end]` via a coarse grid search followed by derivative-free **Brent's method** refinement (parabolic interpolation with golden-section fallback).
+- **Panic-Free Error Handling**: All validation and statistical errors implement `Display` and `std::error::Error` (`ProblemError`, `WeightError`, `StatsError`, and unified `FitError`).
 
 ## Installation
 
@@ -243,16 +245,57 @@ Notice that columns **0–2** do not depend on `R`, `m`, or `c` at all (the mode
 
 > **Tip:** If your `sigma_y` values are only *relative* weights, multiply `stats.covariance` by `stats.reduced_chi_squared` (and `stats.std_errors` by `stats.reduced_chi_squared.sqrt()`).
 
+## Finding 1D Extrema (`find_min` & `find_max`)
+
+> **Scope (`X = f64` only):** `find_min` and `find_max` are implemented exclusively for **1D scalar models** (`GenericFitProblem<M, f64, W, N>`). Because both grid sampling over `[start, end]` and Brent's 1D bracketed refinement require a continuous scalar domain, these methods are intentionally unavailable at compile time for multi-channel (`enum`), multi-dimensional (`(f64, f64)`), or global-fit input types `X != f64`.
+
+### `find_min` vs. `find_max`
+
+| Method | Objective on `[start, end]` | Typical Use Cases | Return Value |
+| :--- | :--- | :--- | :--- |
+| `find_min(start, end, steps)` | Minimizes `f(x)` | Optimal transmission window (minimum attenuation), deepest trough of a damped oscillation, energy minimum | `Option<(x_min, y_min)>` |
+| `find_max(start, end, steps)` | Maximizes `f(x)` *(internally minimizes `-f(x)` and restores the sign of `y`)* | Absorption/emission peak center & height, resonance peak, highest crest of an oscillation | `Option<(x_max, y_max)>` |
+
+### How the Two-Phase Search Works
+
+Both methods share the same derivative-free, panic-free two-phase algorithm:
+
+1. **Phase 1 — Coarse Grid Search (`steps` points on `[start, end]`):**
+   Evaluates the fitted curve across `steps` evenly spaced points **including both endpoints** `start` and `end`. This reliably locates the *global* valley (`find_min`) or *global* peak (`find_max`) even on multimodal or oscillating curves (see `examples/damped_sine.rs`).
+   - For smooth, unimodal intervals, `steps = 20..100` is typically sufficient.
+   - For strongly oscillating curves, choose `steps` dense enough to sample every half-period at least once.
+2. **Phase 2 — Brent's Method Refinement:**
+   Takes the local bracket `[x_{i-1}, x_{i+1}]` around the best grid point and applies **Brent's method** (inverse parabolic interpolation with automatic golden-section fallback). Without requiring derivatives, this refines the extremum in ~5–15 extra evaluations to near IEEE-754 `f64` precision (`~O(sqrt(EPSILON)) ≈ 1.5e-8` in `x`, and `~1e-12` near `x = 0`).
+   - **Boundary extrema preserved:** If the curve is strictly monotonic on `[start, end]`, the refined interior point is only accepted when it strictly improves on the best grid point—so exact boundary minima/maxima at `start` or `end` are preserved.
+
+```rust
+// Optical fiber: minimum attenuation (transmission window) & OH absorption peak maximum
+if let Some((x_min, y_min)) = result.find_min(1.4, 2.0, 100) {
+    println!("Minimum at x = {x_min:.6}, y = {y_min:.6}");
+}
+if let Some((x_max, y_max)) = result.find_max(1.2, 1.5, 100) {
+    println!("Peak maximum at x = {x_max:.6}, y = {y_max:.6}");
+}
+```
+
+Both methods return `None` if `steps == 0`, `start > end`, either bound is `NaN`/`inf`, or no finite model value is found in `[start, end]`.
+
 ## Examples
 
 The repository includes plotting examples using `cartesius`:
 
 ```bash
-# 6-parameter optical fiber attenuation fit (unweighted, analytical Jacobian)
+# 6-parameter optical fiber attenuation fit (unweighted, analytical Jacobian, find_min/find_max)
 cargo run --example optical_fiber
 
 # 3-parameter radioactive decay fit (weighted with Poisson uncertainties, numerical Jacobian)
 cargo run --example radioactive_decay
+
+# 5-parameter damped sine wave fit (non-monotonic, unweighted, numerical Jacobian)
+cargo run --example damped_sine
+
+# 3-parameter complex impedance (EIS) multi-channel fit (weighted, analytical Jacobian)
+cargo run --example impedance_eis
 ```
 
 ## Architectural Scope

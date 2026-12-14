@@ -1,7 +1,8 @@
 //! Example 1: Glasfaser-Dämpfungsmodell (ungewichtet / Zero-Cost `Unweighted`).
 //!
-//! Demonstriert ein 6-Parameter-Modell mit analytischer Jacobi-Matrix und
-//! anschließender Bestimmung des optimalen Transmissionsfensters.
+//! Demonstriert ein 6-Parameter-Modell mit analytischer Jacobi-Matrix sowie die
+//! präzise Bestimmung des optimalen Transmissionsfensters (`find_min`) und des
+//! OH-Absorptionspeaks (`find_max`) per Grid-Search + Brent-Verfeinerung.
 //!
 //! Ausführen mit: `cargo run --example optical_fiber`
 
@@ -85,27 +86,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- Optical Fiber Fit (Unweighted) ---");
     println!("Auswertungen: {}\n", report.number_of_evaluations);
 
-    if let Ok(stats) = result.fit_statistics() {
+    let stats = result.fit_statistics()?;
+    println!(
+        "Geschätzte Residualvarianz s^2: {:.5} (dof = {})\n",
+        stats.reduced_chi_squared, stats.dof
+    );
+    for i in 0..6 {
         println!(
-            "Geschätzte Residualvarianz s^2: {:.5} (dof = {})\n",
-            stats.reduced_chi_squared, stats.dof
+            "{}: {:7.4} ± {:.4}  (Erwartet: {:.4})",
+            param_names[i],
+            result.params()[i],
+            stats.std_errors[i],
+            true_params[i]
         );
-        for i in 0..6 {
-            println!(
-                "{}: {:7.4} ± {:.4}  (Erwartet: {:.4})",
-                param_names[i],
-                result.params()[i],
-                stats.std_errors[i],
-                true_params[i]
-            );
-        }
     }
 
-    // 4. Optimales Transmissionsfenster bestimmen
-    if let Some((window_x, window_y)) = result.find_min(1.4, 2.0, 1000) {
-        println!("\n--- Physics Results ---");
-        println!("Transmission Window: {:.4} µm", window_x);
-        println!("Minimum Damping:     {:.4} dB", window_y);
+    // 4. Optimales Transmissionsfenster & OH-Absorptionspeak per Grid-Search + Brent bestimmen
+    println!("\n--- Physics Results ---");
+    if let Some((window_x, window_y)) = result.find_min(1.4, 2.0, 100) {
+        println!("Transmission Window: {:.6} µm", window_x);
+        println!("Minimum Damping:     {:.6} dB", window_y);
+    }
+    if let Some((peak_x, peak_y)) = result.find_max(1.2, 1.5, 100) {
+        println!("OH Peak Maximum:     {:.6} µm ({:.4} dB)", peak_x, peak_y);
     }
 
     // 5. Plot mit cartesius

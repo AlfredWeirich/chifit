@@ -2,6 +2,9 @@
 //! mit `chifit` und `cartesius`-Plot.
 //!
 //! Modell: `y(t) = A * exp(-gamma * t) * sin(omega * t + phi) + C`
+//! - Demonstriert die automatische numerische Jacobi-Matrix für eine oszillierende Kurve.
+//! - Bestimmt das globale Maximum (höchster Wellenberg) und Minimum (tiefstes Tal)
+//!   der gefitteten Schwingung via `find_max` und `find_min` (Grid-Search + Brent-Verfeinerung).
 //!
 //! Ausführen mit: `cargo run --example damped_sine`
 
@@ -85,24 +88,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- Damped Sine Fit (Unweighted) ---");
     println!("Auswertungen: {}\n", report.number_of_evaluations);
 
-    if let Ok(stats) = result.fit_statistics() {
+    let stats = result.fit_statistics()?;
+    println!(
+        "Geschätzte Residualvarianz s^2: {:.5} (dof = {})\n",
+        stats.reduced_chi_squared, stats.dof
+    );
+    for i in 0..5 {
         println!(
-            "Geschätzte Residualvarianz s^2: {:.5} (dof = {})\n",
-            stats.reduced_chi_squared, stats.dof
+            "{}: {:7.4} ± {:.4}  (Erwartet: {:.4})",
+            names[i],
+            result.params()[i],
+            stats.std_errors[i],
+            true_params[i]
         );
-        for i in 0..5 {
-            println!(
-                "{}: {:7.4} ± {:.4}  (Erwartet: {:.4})",
-                names[i],
-                result.params()[i],
-                stats.std_errors[i],
-                true_params[i]
-            );
-        }
     }
 
     // --------------------------------------------------------
-    // 4. Plot mit cartesius erstellen
+    // 4. Globales Maximum & Minimum per Grid-Search + Brent bestimmen
+    // --------------------------------------------------------
+    // Da die Schwingung über [0, 10] mehrere lokale Extrema besitzt, lokalisiert
+    // der grobe Grid-Search (200 Stützstellen) zuerst das globale Tal/Maximum,
+    // bevor Brents Methode die exakte Position verfeinert.
+    println!("\n--- Schwingungsextrema in [0.0, 10.0] s ---");
+    if let Some((t_max, y_max)) = result.find_max(0.0, 10.0, 200) {
+        println!("Globales Maximum: y({:.6} s) = {:+.6}", t_max, y_max);
+    }
+    if let Some((t_min, y_min)) = result.find_min(0.0, 10.0, 200) {
+        println!("Globales Minimum: y({:.6} s) = {:+.6}", t_min, y_min);
+    }
+
+    // --------------------------------------------------------
+    // 5. Plot mit cartesius erstellen
     // --------------------------------------------------------
     // Gemessene Datenpunkte (grauer Scatter-Plot)
     let raw_series = Series::new(

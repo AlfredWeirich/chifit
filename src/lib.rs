@@ -1,7 +1,9 @@
 //! Generische, Zero-Cost Levenberg-Marquardt Curve-Fitting Library.
 //!
 //! Unterstützt sowohl klassisches 1D-Curve-Fitting (`X = f64`) als auch
-//! Multi-Channel- und Global-Fitting über beliebige Eingabetypen `X`.
+//! Multi-Channel- und Global-Fitting über beliebige Eingabetypen `X`, gewichtete
+//! Kleinste-Quadrate-Fits (WLS), Kovarianz-Statistiken sowie präzise 1D-Extrema-Suche
+//! ([`GenericFitProblem::find_min`] / [`GenericFitProblem::find_max`] mit Brent-Verfeinerung).
 
 use levenberg_marquardt::LeastSquaresProblem;
 use nalgebra::base::storage::Owned;
@@ -58,55 +60,126 @@ pub trait FitModel<X = f64, const N: usize = 1> {
     }
 }
 
-/// Fehler beim Erstellen eines [`GenericFitProblem`].
+/// Fehler beim Erstellen und Validieren eines [`GenericFitProblem`].
+///
+/// Alle Varianten verhindern Laufzeit-Panics sowie das Einschleusen von `NaN`- oder
+/// `inf`-Werten in den Levenberg-Marquardt-Solver. Der Typ implementiert [`std::fmt::Display`]
+/// und [`std::error::Error`] und lässt sich via `?` direkt in [`FitError`] oder
+/// `Box<dyn std::error::Error>` umwandeln.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProblemError {
     /// Die Anzahl der `x`- und `y`-Werte stimmt nicht überein.
     #[error("length mismatch between x ({x_len}) and y ({y_len})")]
-    LengthMismatch { x_len: usize, y_len: usize },
-    /// Mindestens ein Messwert `y_i` ist `NaN` oder unendlich.
+    LengthMismatch {
+        /// Anzahl der übergebenen Eingabepunkte `x`.
+        x_len: usize,
+        /// Anzahl der übergebenen Messwerte `y`.
+        y_len: usize,
+    },
+    /// Mindestens ein Messwert `y[index]` ist `NaN` oder unendlich (`±inf`).
     #[error("non-finite observation y at index {index}")]
-    InvalidObservation { index: usize },
-    /// Mindestens ein Startparameter in `initial_guess` ist `NaN` oder unendlich.
+    InvalidObservation {
+        /// 0-basierter Index des ersten ungültigen Messwerts in `y`.
+        index: usize,
+    },
+    /// Mindestens ein Startparameter `initial_guess[index]` ist `NaN` oder unendlich (`±inf`).
     #[error("non-finite initial parameter at index {index}")]
-    InvalidInitialGuess { index: usize },
+    InvalidInitialGuess {
+        /// 0-basierter Index des ersten ungültigen Startparameters.
+        index: usize,
+    },
 }
 
-/// Fehler beim Validieren von Messunsicherheiten (`sigma_y`).
+/// Fehler beim Validieren von Messunsicherheiten (`sigma_y`) für Weighted Least Squares.
+///
+/// Implementiert [`std::fmt::Display`] und [`std::error::Error`] und konvertiert über `?`
+/// automatisch in [`FitError`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WeightError {
     /// Die Anzahl der Unsicherheiten stimmt nicht mit der Anzahl der Datenpunkte überein.
     #[error("length mismatch for uncertainties: expected {expected}, got {got}")]
-    LengthMismatch { expected: usize, got: usize },
-    /// Mindestens ein `sigma_i` ist `<= 0`, `NaN`, `inf` oder nicht endlich invertierbar.
+    LengthMismatch {
+        /// Erwartete Länge (entspricht `y.len()`).
+        expected: usize,
+        /// Tatsächliche Länge des übergebenen `sigma_y`-Vektors.
+        got: usize,
+    },
+    /// Mindestens ein `sigma_y[index]` ist `<= 0`, `NaN`, `inf` oder so klein (subnormal),
+    /// dass der Kehrwert `1.0 / sigma_i` zu `inf` überläuft.
     #[error("invalid uncertainty sigma_y at index {index}: must be finite, > 0, and invertible")]
-    InvalidSigma { index: usize },
+    InvalidSigma {
+        /// 0-basierter Index des ersten ungültigen Unsicherheitswerts.
+        index: usize,
+    },
 }
 
-/// Fehler bei der statistischen Auswertung nach dem Fit.
+/// Fehler bei der statistischen Auswertung nach dem Fit ([`GenericFitProblem::fit_statistics`]).
+///
+/// Implementiert [`std::fmt::Display`] und [`std::error::Error`] und konvertiert über `?`
+/// automatisch in [`FitError`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StatsError {
-    /// Nicht genügend Datenpunkte (`N_data <= N_params`).
+    /// Nicht genügend Datenpunkte (`N_data <= N_params`), sodass `dof = N_data - N_params <= 0`.
     #[error("insufficient degrees of freedom: {data_points} data points for {params} parameters")]
-    InsufficientDegreesOfFreedom { data_points: usize, params: usize },
-    /// Residuen oder Jacobi-Matrix konnten am Optimum nicht ausgewertet werden.
+    InsufficientDegreesOfFreedom {
+        /// Anzahl der vorhandenen Datenpunkte `N_data`.
+        data_points: usize,
+        /// Anzahl der Modellparameter `N_params`.
+        params: usize,
+    },
+    /// Residuen, Jacobi-Matrix, Chi-Quadrat oder Normalmatrix `J^T * J` ergaben am aktuellen
+    /// Punkt keinen endlichen Wert (z. B. durch `NaN` oder Überlauf).
     #[error("failed to evaluate finite residuals or Jacobian at the current parameters")]
     EvaluationFailed,
-    /// Die Normalmatrix `J^T * J` ist singulär oder nicht positiv definit.
+    /// Die Normalmatrix `J^T * J` ist singulär, nicht positiv definit (Cholesky-Zerlegung
+    /// fehlgeschlagen) oder ihre Inverse enthält nicht-endliche Einträge — typischerweise
+    /// ein Hinweis auf kollineare bzw. nicht identifizierbare Parameter.
     #[error("normal matrix (J^T * J) is singular or not positive definite")]
     SingularNormalMatrix,
 }
 
-/// Zusammenfassender Fehlertyp für alle Operationen in `chifit`.
+/// Zusammenfassender Fehlertyp für alle fehlbaren Operationen in `chifit`.
+///
+/// Ermöglicht eine durchgehende Fehlerweitergabe per `?` über [`GenericFitProblem::new`],
+/// [`GenericFitProblem::with_uncertainties`] und [`GenericFitProblem::fit_statistics`],
+/// ohne `Box<dyn std::error::Error>` oder `anyhow` zu benötigen.
+///
+/// # Beispiel
+///
+/// ```rust
+/// use chifit::nalgebra::{DVector, SVector};
+/// use chifit::{FitError, FitModel, GenericFitProblem, LevenbergMarquardt};
+///
+/// struct Line;
+/// impl FitModel<f64, 2> for Line {
+///     fn eval(&self, x: &f64, p: &SVector<f64, 2>) -> f64 {
+///         p[0] * x + p[1]
+///     }
+/// }
+///
+/// fn run_fit() -> Result<f64, FitError> {
+///     let x = vec![0.0, 1.0, 2.0, 3.0];
+///     let y = DVector::from_vec(vec![1.0, 3.1, 4.9, 7.0]);
+///     let sigma = DVector::from_element(4, 0.1);
+///
+///     let problem = GenericFitProblem::new(Line, x, y, [1.0, 0.0])?
+///         .with_uncertainties(&sigma)?;
+///     let (result, _report) = LevenbergMarquardt::new().minimize(problem);
+///     let stats = result.fit_statistics()?;
+///     Ok(stats.reduced_chi_squared)
+/// }
+///
+/// assert!(run_fit().is_ok());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FitError {
-    /// Fehler beim Erstellen des Optimierungsproblems.
+    /// Fehler beim Erstellen des Optimierungsproblems ([`ProblemError`]).
     #[error(transparent)]
     Problem(#[from] ProblemError),
-    /// Fehler beim Validieren von Messunsicherheiten.
+    /// Fehler beim Validieren von Messunsicherheiten ([`WeightError`]).
     #[error(transparent)]
     Weight(#[from] WeightError),
-    /// Fehler bei der statistischen Auswertung.
+    /// Fehler bei der statistischen Auswertung ([`StatsError`]).
     #[error(transparent)]
     Stats(#[from] StatsError),
 }
@@ -149,6 +222,11 @@ pub struct Weighted {
 }
 
 impl Weighting for Weighted {
+    /// Skaliert das i-te Residuum mit `1 / sigma_i`.
+    ///
+    /// Nutzt `.get(i)` statt direkter Indizierung, um Panics auch bei direktem
+    /// Trait-Aufruf mit ungültigem Index auszuschließen. Innerhalb von
+    /// [`GenericFitProblem`] ist `i < inv_sigma.len()` stets garantiert.
     #[inline(always)]
     fn scale_residual(&self, i: usize, residual: f64) -> f64 {
         self.inv_sigma
@@ -157,6 +235,9 @@ impl Weighting for Weighted {
             .map_or(residual, |w| residual * w)
     }
 
+    /// Skaliert alle Einträge der i-ten Jacobi-Zeile in-place mit `1 / sigma_i`.
+    ///
+    /// Nutzt `.get(i)` für garantierte Panic-Freiheit.
     #[inline(always)]
     fn scale_jacobian_row<const N: usize>(&self, i: usize, row: &mut [f64; N]) {
         if let Some(&w) = self.inv_sigma.get(i) {
@@ -244,10 +325,14 @@ where
 {
     /// Erstellt ein **ungewichtetes** Optimierungsproblem für beliebige Eingabetypen `X`.
     ///
+    /// Die Eingabedaten werden vollständig validiert, bevor sie dem Solver übergeben werden,
+    /// sodass zur Laufzeit keine Panics durch Längenabweichungen oder nicht-endliche Werte
+    /// auftreten.
+    ///
     /// # Fehler
-    /// - [`ProblemError::LengthMismatch`], wenn `x` und `y` unterschiedlich lang sind.
-    /// - [`ProblemError::InvalidObservation`], wenn ein Wert in `y` nicht endlich (`NaN`/`inf`) ist.
-    /// - [`ProblemError::InvalidInitialGuess`], wenn ein Startparameter nicht endlich (`NaN`/`inf`) ist.
+    /// - [`ProblemError::LengthMismatch`], wenn `x.len() != y.len()`.
+    /// - [`ProblemError::InvalidObservation`], wenn ein Messwert in `y` `NaN` oder `±inf` ist.
+    /// - [`ProblemError::InvalidInitialGuess`], wenn ein Startparameter `NaN` oder `±inf` ist.
     pub fn new(
         model: M,
         x: Vec<X>,
@@ -278,16 +363,20 @@ where
             x,
             y,
             weighting: Unweighted,
+            // `SVector::from([f64; N])` konvertiert compile-zeitgeprüft ohne Slice-Assert.
             params: SVector::from(initial_guess),
         })
     }
 
     /// Wandelt das Problem per Typestate-Übergang in ein **gewichtetes** Problem (WLS) um.
     ///
+    /// Speichert einmalig die Kehrwerte `1 / sigma_i`, sodass in der heißen Solver-Schleife
+    /// pro Residuum und Jacobi-Zeile nur schnelle Multiplikationen statt Divisionen anfallen.
+    ///
     /// # Fehler
     /// - [`WeightError::LengthMismatch`], wenn `sigma_y` nicht dieselbe Länge wie `y` hat.
-    /// - [`WeightError::InvalidSigma`], wenn ein Wert `<= 0`, nicht endlich oder sein Kehrwert
-    ///   `1 / sigma_i` nicht endlich ist.
+    /// - [`WeightError::InvalidSigma`], wenn ein Wert `<= 0`, nicht endlich oder so klein
+    ///   (subnormal) ist, dass `1.0 / sigma_i` zu `inf` überläuft.
     pub fn with_uncertainties(
         self,
         sigma_y: &DVector<f64>,
@@ -304,6 +393,7 @@ where
             if !s.is_finite() || s <= 0.0 {
                 return Err(WeightError::InvalidSigma { index: i });
             }
+            // Schutz gegen subnormale Werte (z. B. 1e-320), bei denen 1.0 / s zu +inf überläuft.
             let inv = 1.0 / s;
             if !inv.is_finite() {
                 return Err(WeightError::InvalidSigma { index: i });
@@ -339,6 +429,19 @@ where
     }
 
     /// Berechnet Kovarianzmatrix, 1-Sigma-Standardfehler und reduziertes Chi-Quadrat am Optimum.
+    ///
+    /// Die Parameter-Kovarianzmatrix ergibt sich über eine Stack-allokierte Cholesky-Zerlegung
+    /// der Normalmatrix als `C = s^2 * (J^T * J)^-1`:
+    /// - Bei [`Unweighted`] wird `s^2 = ||r||^2 / dof` (geschätzte Residualvarianz) verwendet.
+    /// - Bei [`Weighted`] wird `s^2 = 1.0` verwendet (setzt absolute Messunsicherheiten `sigma_y`
+    ///   voraus).
+    ///
+    /// # Fehler
+    /// - [`StatsError::InsufficientDegreesOfFreedom`], wenn `x.len() <= N`.
+    /// - [`StatsError::EvaluationFailed`], wenn Residuen, Jacobi-Matrix, reduziertes Chi-Quadrat
+    ///   oder `J^T * J` nicht endlich ausgewertet werden können.
+    /// - [`StatsError::SingularNormalMatrix`], wenn `J^T * J` nicht positiv definit ist oder
+    ///   die resultierende Kovarianzmatrix nicht-endliche Einträge enthält.
     pub fn fit_statistics(&self) -> Result<FitStatistics<N>, StatsError> {
         let data_points = self.x.len();
         let dof = data_points.checked_sub(N).filter(|&d| d > 0).ok_or(
@@ -356,6 +459,7 @@ where
             return Err(StatsError::EvaluationFailed);
         }
 
+        // Normalmatrix J^T * J (bereits inkl. WLS-Skalierung 1 / sigma_i in J)
         let jtj: SMatrix<f64, N, N> = jac.tr_mul(&jac);
         if jtj.iter().any(|v| !v.is_finite()) {
             return Err(StatsError::EvaluationFailed);
@@ -372,6 +476,7 @@ where
             return Err(StatsError::SingularNormalMatrix);
         }
 
+        // Diagonale vor sqrt() auf >= 0 klemmen, um -0.0 / Rundungsrauschen abzufangen
         let std_errors = covariance.diagonal().map(|var| var.max(0.0).sqrt());
 
         Ok(FitStatistics {
@@ -383,38 +488,346 @@ where
     }
 }
 
+/// Minimiert eine eindimensionale Zielfunktion `f` im offenen Klammerintervall `(a, b)`
+/// mittels **Brents Methode** (Richard P. Brent, *Algorithms for Minimization without
+/// Derivatives*, 1973, Kapitel 5).
+///
+/// # Funktionsweise
+/// Das Verfahren kombiniert zwei Strategien ohne Ableitungen:
+/// 1. **Inverse parabolische Interpolation** durch die drei zuletzt besten Stützstellen
+///    `(x, w, v)` für superlineare Konvergenz auf glatten Kurven (typischerweise 5–15
+///    Auswertungen).
+/// 2. **Goldener-Schnitt-Fallback**, sobald der Parabelschritt außerhalb von `(a, b)` liegt,
+///    die Konvergenz zu langsam ist (`|p| >= 0.5 * |q * e_prev|`) oder der Schritt zu dicht an
+///    die Intervallgrenzen führt. Dadurch bleibt Konvergenz garantiert.
+///
+/// # Genauigkeit in `f64`
+/// Nahe einem glatten Minimum verhält sich `f(x)` quadratisch (`f(x* + dx) ≈ f(x*) + 0.5*f''*dx^2`).
+/// In IEEE-754-`f64` lässt sich `x*` daher grundsätzlich nur bis auf `O(sqrt(EPSILON) * |x*|)`
+/// (`≈ 1.49e-8 * |x*|`) auflösen; `ABS_TOL = 1e-12` deckt zusätzlich Minima nahe `x* = 0` ab.
+///
+/// # Rückgabewert & Fehlerverhalten
+/// - Gibt `None` zurück, wenn `a` oder `b` nicht endlich sind, `a >= b` gilt oder bereits
+///   der erste innere Startpunkt einen nicht-endlichen Funktionswert (`NaN`/`inf`) liefert.
+/// - Tritt während der Iteration ein nicht-endlicher Funktionswert auf, wird die Suche
+///   sauber abgebrochen und das bis dahin beste endliche Paar `(x, f(x))` zurückgegeben.
+fn brent_minimize<F>(mut a: f64, mut b: f64, f: F) -> Option<(f64, f64)>
+where
+    F: Fn(f64) -> f64,
+{
+    if !a.is_finite() || !b.is_finite() || a >= b {
+        return None;
+    }
+
+    // Komplement zum Goldenen Schnitt: (3 - sqrt(5)) / 2 ≈ 0.3819660112501051
+    const CGOLD: f64 = 0.381_966_011_250_105_1;
+    // Sicherheitslimit gegen Endlosschleifen bei extrem flachen/verrauschten Kurven
+    const MAX_ITER: usize = 100;
+    // Absolute Mindesttoleranz für Minima nahe x = 0
+    const ABS_TOL: f64 = 1e-12;
+    let sqrt_eps = f64::EPSILON.sqrt();
+
+    // Startpunkt im Goldenen Schnitt innerhalb (a, b)
+    let mut x = a + CGOLD * (b - a);
+    let mut fx = f(x);
+    if !fx.is_finite() {
+        return None;
+    }
+
+    // 3-Punkt-Historie für die parabolische Interpolation:
+    // - `x` / `fx`: Punkt mit dem bisher kleinsten Funktionswert
+    // - `w` / `fw`: Punkt mit dem zweitkleinsten Funktionswert
+    // - `v` / `fv`: vorheriger Wert von `w` (drittbester Stützpunkt)
+    let mut w = x;
+    let mut v = x;
+    let mut fw = fx;
+    let mut fv = fx;
+
+    // Schrittweiten-Historie:
+    // - `d`: im aktuellen Schritt gewählter Versatz (u = x + d)
+    // - `e`: Versatz aus dem vorletzten Schritt (Steuergröße für Parabel-Akzeptanz)
+    let mut d = 0.0_f64;
+    let mut e = 0.0_f64;
+
+    for _ in 0..MAX_ITER {
+        let xm = 0.5 * (a + b);
+        let tol1 = sqrt_eps * x.abs() + ABS_TOL;
+        let tol2 = 2.0 * tol1;
+
+        // Konvergenztest: `x` liegt innerhalb von `tol2` zu beiden Intervallgrenzen `a` und `b`
+        // (äquivalent zu `max(x - a, b - x) <= tol2`).
+        if (x - xm).abs() <= tol2 - 0.5 * (b - a) {
+            return Some((x, fx));
+        }
+
+        // Schritt 1: Parabolische Interpolation versuchen, sofern `e` oberhalb der Toleranz liegt
+        let mut use_golden = true;
+        if e.abs() > tol1 {
+            // Scheitelpunkt-Versatz der Parabel durch (v, fv), (w, fw), (x, fx):
+            //   u - x = -p / q
+            // mit p = (x - v)^2*(fx - fw) - (x - w)^2*(fx - fv)
+            // und q = 2 * [(x - v)*(fx - fw) - (x - w)*(fx - fv)].
+            let r = (x - w) * (fx - fv);
+            let mut q = (x - v) * (fx - fw);
+            let mut p = (x - v) * q - (x - w) * r;
+            q = 2.0 * (q - r);
+
+            // Vorzeichen so normieren, dass q > 0 gilt und d = p / q direkt den Versatz ergibt
+            if q > 0.0 {
+                p = -p;
+            } else {
+                q = -q;
+            }
+            let e_temp = e;
+            e = d;
+
+            // Parabelschritt nur akzeptieren, wenn:
+            // 1. q > 0 und p, q endlich (nicht kollinear / kein Überlauf),
+            // 2. der Schritt kleiner als die Hälfte des vorletzten Schritts ist (Konvergenzgarantie),
+            // 3. der neue Punkt x + p/q strikt innerhalb (a, b) liegt.
+            if q > 0.0
+                && p.is_finite()
+                && q.is_finite()
+                && p.abs() < (0.5 * q * e_temp).abs()
+                && p > q * (a - x)
+                && p < q * (b - x)
+            {
+                d = p / q;
+                let u = x + d;
+                // Auswertungen unmittelbar an den Rändern `a` oder `b` vermeiden
+                if (u - a) < tol2 || (b - u) < tol2 {
+                    d = if x < xm { tol1 } else { -tol1 };
+                }
+                use_golden = false;
+            }
+        }
+
+        // Schritt 2: Fallback auf sicheren Goldener-Schnitt-Schritt in das größere Teilintervall
+        if use_golden {
+            e = if x >= xm { a - x } else { b - x };
+            d = CGOLD * e;
+        }
+
+        // Mindestschrittweite `tol1` erzwingen, damit `u` von `x` numerisch unterscheidbar bleibt
+        let u = if d.abs() >= tol1 {
+            x + d
+        } else if d > 0.0 {
+            x + tol1
+        } else {
+            x - tol1
+        };
+
+        let fu = f(u);
+        if !fu.is_finite() {
+            return Some((x, fx));
+        }
+
+        // Schritt 3: Klammerintervall [a, b] und 3-Punkt-Historie (x, w, v) aktualisieren
+        if fu <= fx {
+            // Neuer Bestpunkt gefunden: altes `x` wird zur neuen Intervallgrenze
+            if u >= x {
+                a = x;
+            } else {
+                b = x;
+            }
+            v = w;
+            fv = fw;
+            w = x;
+            fw = fx;
+            x = u;
+            fx = fu;
+        } else {
+            // `x` bleibt Bestpunkt: `u` verengt das Klammerintervall
+            if u < x {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == x {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || v == x || v == w {
+                v = u;
+                fv = fu;
+            }
+        }
+    }
+
+    Some((x, fx))
+}
+
 /// Spezialisierte Hilfsmethoden ausschließlich für klassisches 1D-Fitting (`X = f64`).
 impl<M, W, const N: usize> GenericFitProblem<M, f64, W, N>
 where
     M: FitModel<f64, N>,
     W: Weighting,
 {
-    /// Sucht per gleichmäßigem Grid-Search im abgeschlossenen Intervall `[start, end]`
-    /// das Minimum der gefitteten 1D-Kurve.
+    /// Sucht das globale Minimum der gefitteten 1D-Kurve im abgeschlossenen Intervall `[start, end]`.
     ///
-    /// Gibt `None` zurück, wenn `steps == 0`, `start`/`end` nicht endlich sind, `start > end`
-    /// gilt oder alle ausgewerteten Funktionswerte nicht endlich (`NaN`/`inf`) sind.
+    /// # Algorithmus
+    /// Das Verfahren arbeitet zweistufig:
+    /// 1. **Grober Grid-Search:** Wertet die Kurve an `steps` gleichmäßig verteilten Stützstellen
+    ///    über `[start, end]` (inkl. beider Ränder `start` und `end`) aus, um bei multimodalen
+    ///    Kurven zuverlässig das globale Tal zu lokalisieren.
+    /// 2. **Brent-Verfeinerung:** Verfeinert das Minimum im lokalen Klammerintervall um den besten
+    ///    Gitterpunkt mittels **Brents Methode** (parabolische Interpolation mit
+    ///    Goldener-Schnitt-Fallback) ohne Ableitungen.
+    ///
+    /// # Parameter
+    /// - `start`, `end`: Intervallgrenzen mit `start <= end` (beide endlich).
+    /// - `steps`: Anzahl der Gitterpunkte in Phase 1. Für unimodale Kurven genügen bereits wenige
+    ///   Stützstellen (z. B. `steps = 20..100`); bei stark oszillierenden Kurven sollte `steps`
+    ///   groß genug gewählt werden, um jedes Tal mindestens einmal zu treffen.
+    ///
+    /// # Rückgabewert
+    /// Gibt `Some((x_min, y_min))` zurück, oder `None`, wenn `steps == 0`, `start`/`end` nicht
+    /// endlich sind, `start > end` gilt oder alle ausgewerteten Funktionswerte nicht endlich
+    /// (`NaN`/`inf`) sind.
+    ///
+    /// # Beispiel
+    ///
+    /// ```rust
+    /// use chifit::nalgebra::{DVector, SVector};
+    /// use chifit::{FitModel, GenericFitProblem};
+    ///
+    /// struct Parabola;
+    /// impl FitModel<f64, 3> for Parabola {
+    ///     fn eval(&self, x: &f64, p: &SVector<f64, 3>) -> f64 {
+    ///         p[0] * (x - p[1]).powi(2) + p[2]
+    ///     }
+    /// }
+    ///
+    /// let problem = GenericFitProblem::new(
+    ///     Parabola,
+    ///     vec![0.0],
+    ///     DVector::from_vec(vec![0.0]),
+    ///     [1.0, std::f64::consts::SQRT_2, 3.0],
+    /// ).unwrap();
+    ///
+    /// let (x_min, y_min) = problem.find_min(0.0, 4.0, 20).unwrap();
+    /// assert!((x_min - std::f64::consts::SQRT_2).abs() < 1e-7);
+    /// assert!((y_min - 3.0).abs() < 1e-12);
+    /// ```
     pub fn find_min(&self, start: f64, end: f64, steps: usize) -> Option<(f64, f64)> {
+        self.find_extremum(start, end, steps, false)
+    }
+
+    /// Sucht das globale Maximum der gefitteten 1D-Kurve im abgeschlossenen Intervall `[start, end]`.
+    ///
+    /// Arbeitet analog zu [`Self::find_min`] zweistufig über einen Grid-Search mit `steps`
+    /// Stützstellen (inkl. beider Ränder) und anschließender Verfeinerung mittels **Brents Methode**.
+    ///
+    /// # Rückgabewert
+    /// Gibt `Some((x_max, y_max))` zurück, oder `None`, wenn `steps == 0`, `start`/`end` nicht
+    /// endlich sind, `start > end` gilt oder alle ausgewerteten Funktionswerte nicht endlich
+    /// (`NaN`/`inf`) sind.
+    ///
+    /// # Beispiel
+    ///
+    /// ```rust
+    /// use chifit::nalgebra::{DVector, SVector};
+    /// use chifit::{FitModel, GenericFitProblem};
+    ///
+    /// struct Gaussian;
+    /// impl FitModel<f64, 3> for Gaussian {
+    ///     fn eval(&self, x: &f64, p: &SVector<f64, 3>) -> f64 {
+    ///         p[0] * (-0.5 * ((x - p[1]) / p[2]).powi(2)).exp()
+    ///     }
+    /// }
+    ///
+    /// let problem = GenericFitProblem::new(
+    ///     Gaussian,
+    ///     vec![0.0],
+    ///     DVector::from_vec(vec![0.0]),
+    ///     [5.0, 1.38, 0.1],
+    /// ).unwrap();
+    ///
+    /// let (x_max, y_max) = problem.find_max(0.5, 2.5, 50).unwrap();
+    /// assert!((x_max - 1.38).abs() < 1e-7);
+    /// assert!((y_max - 5.0).abs() < 1e-12);
+    /// ```
+    pub fn find_max(&self, start: f64, end: f64, steps: usize) -> Option<(f64, f64)> {
+        self.find_extremum(start, end, steps, true)
+    }
+
+    /// Gemeinsame zweistufige Implementierung (Grid-Search + Brent-Verfeinerung) für
+    /// [`Self::find_min`] (`maximize = false`) und [`Self::find_max`] (`maximize = true`).
+    ///
+    /// Für die Maximierung wird das Vorzeichen der Zielfunktion negiert (`-f(x)`), sodass
+    /// derselbe Minimierer [`brent_minimize`] verwendet werden kann; vor der Rückgabe wird
+    /// der Funktionswert wieder zurücknegiert.
+    fn find_extremum(
+        &self,
+        start: f64,
+        end: f64,
+        steps: usize,
+        maximize: bool,
+    ) -> Option<(f64, f64)> {
         if steps == 0 || !start.is_finite() || !end.is_finite() || start > end {
             return None;
         }
 
-        let mut best: Option<(f64, f64)> = None;
-        let denom = (steps - 1) as f64;
+        // Zielfunktion, die stets minimiert wird: f(x) für find_min, -f(x) für find_max
+        let eval_obj = |x: f64| {
+            let y = self.predict(&x);
+            if maximize { -y } else { y }
+        };
 
-        for i in 0..steps {
-            let x = if steps == 1 {
-                start
+        // Sonderfall: einzelner Punkt oder punktförmiges Intervall [start, start]
+        if steps == 1 || start == end {
+            let y = self.predict(&start);
+            return y.is_finite().then_some((start, y));
+        }
+
+        // Inklusives Gitter auf [start, end]; der letzte Punkt nutzt exakt `end` ohne Rundungsdrift
+        let denom = (steps - 1) as f64;
+        let grid_x = |i: usize| {
+            if i + 1 == steps {
+                end
             } else {
                 start + (end - start) * (i as f64 / denom)
-            };
-            let y = self.predict(&x);
-            if y.is_finite() && best.is_none_or(|(_, min_y)| y < min_y) {
-                best = Some((x, y));
+            }
+        };
+
+        // Phase 1: Grober Grid-Search über das gesamte Intervall [start, end]
+        let mut best: Option<(usize, f64, f64)> = None;
+        for i in 0..steps {
+            let x = grid_x(i);
+            let obj = eval_obj(x);
+            if obj.is_finite() && best.is_none_or(|(_, _, min_obj)| obj < min_obj) {
+                best = Some((i, x, obj));
             }
         }
 
-        best
+        let (best_idx, best_x, best_obj) = best?;
+
+        // Phase 2: Lokales Klammerintervall [x_{i-1}, x_{i+1}] um den besten Gitterpunkt bilden.
+        // Liegt der beste Punkt am Rand (`best_idx == 0` bzw. `steps - 1`), wird das angrenzende
+        // Rand-Teilintervall durchsucht, um auch randnahe innere Extrema zu erfassen.
+        let bracket_a = if best_idx == 0 {
+            start
+        } else {
+            grid_x(best_idx - 1)
+        };
+        let bracket_b = if best_idx + 1 == steps {
+            end
+        } else {
+            grid_x(best_idx + 1)
+        };
+
+        // Verfeinertes Ergebnis nur übernehmen, wenn es strikt besser als der beste Gitterpunkt
+        // ist — dadurch bleiben exakte Rand-Extrema bei streng monotonen Kurven erhalten.
+        if let Some((refined_x, refined_obj)) = brent_minimize(bracket_a, bracket_b, eval_obj)
+            && refined_obj < best_obj
+        {
+            let y = if maximize { -refined_obj } else { refined_obj };
+            return Some((refined_x, y));
+        }
+
+        let y = if maximize { -best_obj } else { best_obj };
+        Some((best_x, y))
     }
 }
 
@@ -766,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn find_min_handles_valid_and_invalid_intervals() -> Result<(), ProblemError> {
+    fn find_min_and_find_max_handle_valid_and_invalid_intervals() -> Result<(), ProblemError> {
         // f(x) = (x - 2)^2 + 3 = x^2 - 4x + 7 -> minimum at x = 2, y = 3
         let problem = GenericFitProblem::new(
             QuadraticModel,
@@ -775,23 +1188,33 @@ mod tests {
             [1.0, -4.0, 7.0],
         )?;
 
-        assert_eq!(problem.find_min(0.0, 4.0, 0), None);
-        assert_eq!(problem.find_min(4.0, 0.0, 10), None);
-        assert_eq!(problem.find_min(f64::NAN, 4.0, 10), None);
-        assert_eq!(problem.find_min(0.0, f64::INFINITY, 10), None);
+        for &(a, b, steps) in &[
+            (0.0, 4.0, 0),
+            (4.0, 0.0, 10),
+            (f64::NAN, 4.0, 10),
+            (0.0, f64::INFINITY, 10),
+        ] {
+            assert_eq!(problem.find_min(a, b, steps), None);
+            assert_eq!(problem.find_max(a, b, steps), None);
+        }
 
-        // Single step evaluates start
+        // Single step or degenerate interval [a, a] evaluates start
         assert_eq!(problem.find_min(2.0, 5.0, 1), Some((2.0, 3.0)));
+        assert_eq!(problem.find_max(2.0, 5.0, 1), Some((2.0, 3.0)));
+        assert_eq!(problem.find_min(1.0, 1.0, 20), Some((1.0, 4.0)));
+        assert_eq!(problem.find_max(1.0, 1.0, 20), Some((1.0, 4.0)));
 
-        // Endpoints are included: on [0.0, 1.0], minimum is at right endpoint x = 1.0 (y = 4.0)
+        // Boundary extrema are preserved on monotonic sub-interval [0.0, 1.0]
+        // f(0) = 7.0 (max), f(1) = 4.0 (min)
         assert_eq!(problem.find_min(0.0, 1.0, 11), Some((1.0, 4.0)));
+        assert_eq!(problem.find_max(0.0, 1.0, 11), Some((0.0, 7.0)));
 
-        // Interior minimum hit exactly on odd grid
-        let min = problem.find_min(0.0, 4.0, 41);
+        // Even with steps == 2, Brent finds the exact interior minimum on [0.0, 4.0]
+        let min = problem.find_min(0.0, 4.0, 2);
         assert!(min.is_some());
         if let Some((x, y)) = min {
-            assert!((x - 2.0).abs() < 1e-12);
-            assert!((y - 3.0).abs() < 1e-12);
+            assert!((x - 2.0).abs() < 1e-7, "x = {x}");
+            assert!((y - 3.0).abs() < 1e-12, "y = {y}");
         }
 
         // Model returning NaN everywhere yields None
@@ -802,7 +1225,99 @@ mod tests {
             [1.0],
         )?;
         assert_eq!(nan_problem.find_min(0.0, 1.0, 10), None);
+        assert_eq!(nan_problem.find_max(0.0, 1.0, 10), None);
         Ok(())
+    }
+
+    #[test]
+    fn find_min_and_find_max_brent_refine_off_grid_irrational_extrema() -> Result<(), ProblemError> {
+        // f(x) = (x - sqrt(2))^2 + pi = x^2 - 2*sqrt(2)*x + (2 + pi)
+        let x_star = std::f64::consts::SQRT_2;
+        let y_star = std::f64::consts::PI;
+
+        let min_problem = GenericFitProblem::new(
+            QuadraticModel,
+            vec![0.0],
+            DVector::from_vec(vec![0.0]),
+            [1.0, -2.0 * x_star, x_star * x_star + y_star],
+        )?;
+
+        // Coarse grid (10 points -> grid spacing ~0.44), Brent refines x_star well beyond grid spacing
+        let min = min_problem.find_min(0.0, 4.0, 10);
+        assert!(min.is_some());
+        if let Some((x, y)) = min {
+            assert!((x - x_star).abs() < 1e-7, "expected {x_star}, got {x}");
+            assert!((y - y_star).abs() < 1e-12, "expected {y_star}, got {y}");
+        }
+
+        // Inverted parabola: g(x) = -(x - e)^2 + 5 -> global maximum at x = e, y = 5
+        let x_peak = std::f64::consts::E;
+        let y_peak = 5.0;
+        let max_problem = GenericFitProblem::new(
+            QuadraticModel,
+            vec![0.0],
+            DVector::from_vec(vec![0.0]),
+            [-1.0, 2.0 * x_peak, y_peak - x_peak * x_peak],
+        )?;
+
+        let max = max_problem.find_max(0.0, 5.0, 10);
+        assert!(max.is_some());
+        if let Some((x, y)) = max {
+            assert!((x - x_peak).abs() < 1e-7, "expected {x_peak}, got {x}");
+            assert!((y - y_peak).abs() < 1e-12, "expected {y_peak}, got {y}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn find_min_and_find_max_locate_global_extremum_on_multimodal_curve() -> Result<(), ProblemError>
+    {
+        // f(x) = sin(x) + 0.1 * x on [0, 12]:
+        // Global minimum near x ≈ 3*pi/2 - arcsin(0.1) ≈ 4.61222
+        // Global maximum near x ≈ 5*pi/2 - arcsin(0.1) ... actually at x ≈ 5*pi/2 + ... check:
+        // f'(x) = cos(x) + 0.1 = 0 => cos(x) = -0.1
+        struct TiltedSine;
+        impl FitModel<f64, 1> for TiltedSine {
+            fn eval(&self, x: &f64, p: &SVector<f64, 1>) -> f64 {
+                x.sin() + p[0] * x
+            }
+        }
+
+        let problem =
+            GenericFitProblem::new(TiltedSine, vec![0.0], DVector::from_vec(vec![0.0]), [0.1])?;
+
+        // First minimum in [0, 12] is deeper than second because +0.1*x slopes upward:
+        // cos(x) = -0.1 in (pi, 2*pi) => x = 2*pi - acos(-0.1)
+        let expected_min_x = 2.0 * std::f64::consts::PI - (-0.1_f64).acos();
+        let expected_min_y = expected_min_x.sin() + 0.1 * expected_min_x;
+
+        let min = problem.find_min(0.0, 12.0, 100);
+        assert!(min.is_some());
+        if let Some((x, y)) = min {
+            assert!((x - expected_min_x).abs() < 1e-7, "x = {x}, expected {expected_min_x}");
+            assert!((y - expected_min_y).abs() < 1e-12, "y = {y}, expected {expected_min_y}");
+        }
+
+        // Second peak in [0, 12] is higher than first because +0.1*x slopes upward:
+        // cos(x) = -0.1 in (2*pi, 3*pi) => x = 2*pi + acos(-0.1)
+        let expected_max_x = 2.0 * std::f64::consts::PI + (-0.1_f64).acos();
+        let expected_max_y = expected_max_x.sin() + 0.1 * expected_max_x;
+
+        let max = problem.find_max(0.0, 12.0, 100);
+        assert!(max.is_some());
+        if let Some((x, y)) = max {
+            assert!((x - expected_max_x).abs() < 1e-7, "x = {x}, expected {expected_max_x}");
+            assert!((y - expected_max_y).abs() < 1e-12, "y = {y}, expected {expected_max_y}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn brent_minimize_handles_invalid_bounds_and_nan_gracefully() {
+        assert_eq!(brent_minimize(2.0, 1.0, |x| x * x), None);
+        assert_eq!(brent_minimize(1.0, 1.0, |x| x * x), None);
+        assert_eq!(brent_minimize(f64::NAN, 1.0, |x| x * x), None);
+        assert_eq!(brent_minimize(0.0, 1.0, |_| f64::NAN), None);
     }
 
     #[test]
