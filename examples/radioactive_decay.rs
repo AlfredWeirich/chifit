@@ -34,7 +34,7 @@ fn rand_normal() -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --------------------------------------------------------
     // 1. Synthetische Zählraten über 60 Minuten erzeugen (1 Messung pro Minute)
     // --------------------------------------------------------
@@ -52,7 +52,7 @@ fn main() {
     let mut sigmas = Vec::with_capacity(num_points);
 
     for &t in &t_vals {
-        let exact = RadioactiveDecayModel.eval(&t, &SVector::from_column_slice(&true_params));
+        let exact = RadioactiveDecayModel.eval(&t, &SVector::from(true_params));
         // Poisson-Statistik: Varianz == Erwartungswert -> sigma = sqrt(N)
         let sigma = exact.sqrt();
         let noisy = (exact + rand_normal() * sigma).max(1.0);
@@ -75,20 +75,17 @@ fn main() {
         t_vals,
         DVector::from_vec(counts),
         [800.0, 0.05, 10.0], // Grobe Startschätzung
-    )
-    .with_uncertainties(&DVector::from_vec(sigmas))
-    .expect("Alle sigma_y Werte müssen endlich und > 0 sein");
+    )?
+    .with_uncertainties(&DVector::from_vec(sigmas))?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
         .with_patience(100)
         .minimize(problem);
 
-    assert!(
-        report.termination.was_successful(),
-        "LM-Optimierung fehlgeschlagen: {:?}",
-        report.termination
-    );
+    if !report.termination.was_successful() {
+        return Err(format!("LM-Optimierung fehlgeschlagen: {:?}", report.termination).into());
+    }
 
     // --------------------------------------------------------
     // 3. Ergebnisse, Chi^2 und Halbwertszeit ausgeben
@@ -198,11 +195,11 @@ fn main() {
         .x_label("Time (min)")
         .y_label("Counts")
         .with_y_label_area_size(72)
-        .try_with_x_range(-2.0, 62.0)
-        .unwrap();
+        .try_with_x_range(-2.0, 62.0)?;
 
     let _ = cartesius::run_static(
         "Radioactive Decay Fit",
         MultiChart::new(vec![GridItem::Chart(chart)]).with_x_space(100),
     );
+    Ok(())
 }

@@ -30,13 +30,13 @@ impl FitModel<f64, 5> for DampedSineModel {
     // (zentrale Finite Differenzen).
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --------------------------------------------------------
     // 1. Synthetische Messdaten erzeugen (t = 0.0 bis 9.9 s)
     // --------------------------------------------------------
     let num_points = 100;
     let true_params = [2.5, 0.35, 3.2, 0.7, 0.5]; // [A, gamma, omega, phi, C]
-    let true_vec = SVector::from_column_slice(&true_params);
+    let true_vec = SVector::from(true_params);
 
     let t_vals: Vec<f64> = (0..num_points).map(|i| i as f64 * 0.1).collect();
     let y_vals: Vec<f64> = t_vals
@@ -60,18 +60,16 @@ fn main() {
         t_vals,
         DVector::from_vec(y_vals),
         initial_guess,
-    );
+    )?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
         .with_patience(200)
         .minimize(problem);
 
-    assert!(
-        report.termination.was_successful(),
-        "LM-Optimierung fehlgeschlagen: {:?}",
-        report.termination
-    );
+    if !report.termination.was_successful() {
+        return Err(format!("LM-Optimierung fehlgeschlagen: {:?}", report.termination).into());
+    }
 
     // --------------------------------------------------------
     // 3. Ergebnisse inkl. 1-Sigma-Standardfehler ausgeben
@@ -140,11 +138,11 @@ fn main() {
         .series(vec![raw_series, fit_series])
         .x_label("Time (s)")
         .y_label("Amplitude")
-        .try_with_x_range(-0.2, 10.2)
-        .unwrap();
+        .try_with_x_range(-0.2, 10.2)?;
 
     let _ = cartesius::run_static(
         "Damped Sine Fit",
         MultiChart::new(vec![GridItem::Chart(chart)]).with_x_space(100),
     );
+    Ok(())
 }

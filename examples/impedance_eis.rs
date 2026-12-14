@@ -84,7 +84,7 @@ fn rand_normal() -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --------------------------------------------------------
     // 1. Synthetische Impedanzdaten über 4 Frequenzdekaden erzeugen
     // --------------------------------------------------------
@@ -92,7 +92,7 @@ fn main() {
     let true_rs = 15.0;
     let true_rp = 120.0;
     let true_cap = 2.5e-6;
-    let true_p = SVector::from_column_slice(&[true_rs, true_rp, true_cap]);
+    let true_p = SVector::from([true_rs, true_rp, true_cap]);
 
     // 50 logarithmisch verteilte Frequenzen von 1 Hz bis 100 kHz
     let num_freqs = 50;
@@ -148,26 +148,23 @@ fn main() {
         x_data,
         DVector::from_vec(y_data),
         initial_guess,
-    )
-    .with_uncertainties(&DVector::from_vec(sigma_data))
-    .expect("Alle Unsicherheiten müssen endlich und > 0 sein");
+    )?
+    .with_uncertainties(&DVector::from_vec(sigma_data))?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-12)
         .with_patience(100)
         .minimize(problem);
 
-    assert!(
-        report.termination.was_successful(),
-        "LM-Optimierung fehlgeschlagen: {:?}",
-        report.termination
-    );
+    if !report.termination.was_successful() {
+        return Err(format!("LM-Optimierung fehlgeschlagen: {:?}", report.termination).into());
+    }
 
     // --------------------------------------------------------
     // 3. Ergebnisse & 1-Sigma-Standardfehler ausgeben
     // --------------------------------------------------------
     let p = result.params();
-    let stats = result.fit_statistics().expect("Statistik fehlgeschlagen");
+    let stats = result.fit_statistics()?;
 
     println!("--- Complex Impedance Fit (Randles RC Circuit) ---");
     println!(
@@ -228,11 +225,11 @@ fn main() {
         .series(vec![raw_series, fit_series])
         .x_label("Re(Z) [Ohm]")
         .y_label("-Im(Z) [Ohm]")
-        .try_with_x_range(0.0, 150.0)
-        .unwrap();
+        .try_with_x_range(0.0, 150.0)?;
 
     let _ = cartesius::run_static(
         "EIS Nyquist Fit",
         MultiChart::new(vec![GridItem::Chart(chart)]).with_x_space(100),
     );
+    Ok(())
 }

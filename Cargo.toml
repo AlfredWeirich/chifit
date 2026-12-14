@@ -16,6 +16,7 @@ exclude = [".github/*", "assets/*", "target/*"]
 [dependencies]
 levenberg-marquardt = "0.14"
 nalgebra = "0.33"
+thiserror = "2"
 
 [dev-dependencies]
 cartesius = "0.3"

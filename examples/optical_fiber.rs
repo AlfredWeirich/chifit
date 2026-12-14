@@ -42,7 +42,7 @@ impl FitModel<f64, 6> for OpticalFiberModel {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Synthetische Daten mit Rauschen erzeugen (0.80 µm bis 1.99 µm)
     let num_points = 120;
     let x_vals: Vec<f64> = (0..num_points).map(|i| 0.8 + i as f64 * 0.01).collect();
@@ -59,7 +59,7 @@ fn main() {
     let y_vals: Vec<f64> = x_vals
         .iter()
         .map(|&x| {
-            let exact = OpticalFiberModel.eval(&x, &SVector::from_column_slice(&true_params));
+            let exact = OpticalFiberModel.eval(&x, &SVector::from(true_params));
             exact + (rand::random::<f64>() - 0.5) * 0.3
         })
         .collect();
@@ -70,18 +70,16 @@ fn main() {
         x_vals,
         DVector::from_vec(y_vals),
         [0.5, 0.5, 0.0, 1.0, 1.4, 0.1],
-    );
+    )?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
         .with_patience(100)
         .minimize(problem);
 
-    assert!(
-        report.termination.was_successful(),
-        "LM-Optimierung fehlgeschlagen: {:?}",
-        report.termination
-    );
+    if !report.termination.was_successful() {
+        return Err(format!("LM-Optimierung fehlgeschlagen: {:?}", report.termination).into());
+    }
 
     // 3. Ergebnisse und geschätzte 1-Sigma-Standardfehler ausgeben
     println!("--- Optical Fiber Fit (Unweighted) ---");
@@ -104,10 +102,11 @@ fn main() {
     }
 
     // 4. Optimales Transmissionsfenster bestimmen
-    let (window_x, window_y) = result.find_min(1.4, 2.0, 1000);
-    println!("\n--- Physics Results ---");
-    println!("Transmission Window: {:.4} µm", window_x);
-    println!("Minimum Damping:     {:.4} dB", window_y);
+    if let Some((window_x, window_y)) = result.find_min(1.4, 2.0, 1000) {
+        println!("\n--- Physics Results ---");
+        println!("Transmission Window: {:.4} µm", window_x);
+        println!("Minimum Damping:     {:.4} dB", window_y);
+    }
 
     // 5. Plot mit cartesius
     let raw_series = Series::new(
@@ -142,8 +141,7 @@ fn main() {
         .series(vec![raw_series, fit_series])
         .x_label("Wavelength (µm)")
         .y_label("Damping (dB)")
-        .try_with_x_range(0.7, 2.1)
-        .unwrap()
+        .try_with_x_range(0.7, 2.1)?
         .log_scale(true, false)
         .log_keys(Some(vec![0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0]), None);
 
@@ -151,4 +149,5 @@ fn main() {
         "Optical Fiber Fit",
         MultiChart::new(vec![GridItem::Chart(chart)]).with_x_space(100),
     );
+    Ok(())
 }

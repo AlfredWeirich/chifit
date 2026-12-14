@@ -12,7 +12,6 @@ A generic, zero-cost **Levenberg-Marquardt** non-linear least squares curve-fitt
 
 - **Compile-Time Parameter Sizing (`const N: usize`)**: Parameter vectors (`SVector<f64, N>`) and normal matrices (J<sup>T</sup>J) are stack-allocated with zero heap overhead.
 - **Generic Input Domain (`FitModel<X, N>`)**: Use `f64` for standard 1D curve fitting (`FitModel<f64, N>`), or pass any custom `enum` or `struct` for **multi-channel**, **multi-dimensional**, and **global fitting** across coupled datasets.
-- **multi-dimensional**, and **global fitting** across coupled datasets.
 - **Zero-Cost Weighting (WLS)**: Uses a typestate strategy (`Unweighted` vs. `Weighted`). `Unweighted` is a Zero-Sized Type (0 bytes) whose scaling methods compile away completely—no branches or redundant multiplications in the solver hot loop.
 - **Automatic or Analytical Jacobians**: Implement only `FitModel::eval` to get central finite-difference derivatives out of the box, or override `FitModel::jacobian_row` for maximum speed and precision.
 - **Built-in Fit Statistics**: Compute the parameter covariance matrix **C**, 1σ standard errors, and reduced chi-squared (χ<sup>2</sup><sub>ν</sub>) at the optimum via stack-allocated Cholesky decomposition.
@@ -50,33 +49,34 @@ impl FitModel<f64, 3> for DecayModel {
 ### 2. Run an Unweighted or Weighted Fit
 
 ```rust
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
     let y = DVector::from_vec(vec![102.0, 63.0, 41.0, 28.0, 21.0, 17.0]);
     let sigma_y = y.map(|v| v.sqrt()); // Poisson counting uncertainties
 
     // Unweighted (zero-cost `Unweighted` ZST):
-    let problem = GenericFitProblem::new(DecayModel, t, y, [80.0, 0.5, 10.0]);
+    let problem = GenericFitProblem::new(DecayModel, t, y, [80.0, 0.5, 10.0])?;
 
     // Optional: Transition to Weighted Least Squares (WLS):
-    let problem = problem
-        .with_uncertainties(&sigma_y)
-        .expect("all uncertainties must be finite and > 0");
+    let problem = problem.with_uncertainties(&sigma_y)?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
         .with_patience(100)
         .minimize(problem);
 
-    assert!(report.termination.was_successful());
+    if !report.termination.was_successful() {
+        return Err(format!("optimization failed: {:?}", report.termination).into());
+    }
 
     // Extract parameter estimates and 1-sigma uncertainties
-    let stats = result.fit_statistics().expect("non-singular normal matrix");
+    let stats = result.fit_statistics()?;
     println!("Reduced chi^2: {:.4} (dof = {})", stats.reduced_chi_squared, stats.dof);
 
     for (i, (&val, &err)) in result.params().iter().zip(stats.std_errors.iter()).enumerate() {
         println!("p[{i}] = {val:.4} ± {err:.4}");
     }
+    Ok(())
 }
 ```
 
@@ -119,13 +119,13 @@ impl FitModel<ImpedanceChannel, 2> for RcImpedanceModel {
     }
 }
 
-fn fit_impedance() {
+fn fit_impedance() -> Result<(), Box<dyn std::error::Error>> {
     let frequencies = [10.0, 100.0, 1_000.0, 10_000.0];
     let mut x_data = Vec::new();
     let mut y_data = Vec::new();
 
     // True values: R = 100.0 Ω, C = 1.0 µF
-    let true_p = SVector::from_column_slice(&[100.0, 1e-6]);
+    let true_p = SVector::from([100.0, 1e-6]);
     for &w in &frequencies {
         let re = ImpedanceChannel::Real(w);
         let im = ImpedanceChannel::Imag(w);
@@ -141,11 +141,14 @@ fn fit_impedance() {
         x_data,
         DVector::from_vec(y_data),
         [80.0, 2e-6],
-    );
+    )?;
 
     let (result, report) = LevenbergMarquardt::new().minimize(problem);
-    assert!(report.termination.was_successful());
+    if !report.termination.was_successful() {
+        return Err(format!("optimization failed: {:?}", report.termination).into());
+    }
     println!("Fitted R = {:.2} Ω, C = {:.3e} F", result.params()[0], result.params()[1]);
+    Ok(())
 }
 ```
 

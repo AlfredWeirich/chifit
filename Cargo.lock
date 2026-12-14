@@ -465,6 +465,7 @@ dependencies = [
  "levenberg-marquardt",
  "nalgebra",
  "rand",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
