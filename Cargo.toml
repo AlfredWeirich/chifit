@@ -1,15 +1,15 @@
 [package]
 name = "chifit"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
-authors = ["Your Name <you@example.com>"]
-description = "Zero-cost, stack-allocated non-linear least squares curve fitting (Levenberg-Marquardt) with optional weighted least squares and covariance statistics."
+authors = ["Alfred Weirich"]
+description = "Zero-cost, generic non-linear curve fitting (Levenberg-Marquardt) with multi-channel/global support, weighted least squares, and covariance statistics."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/chifit"
 documentation = "https://docs.rs/chifit"
 readme = "README.md"
-keywords = ["curve-fitting", "least-squares", "levenberg-marquardt", "optimization", "statistics"]
+keywords = ["curve-fitting", "levenberg-marquardt", "least-squares", "optimization", "statistics"]
 categories = ["science", "mathematics", "algorithms"]
 exclude = [".github/*", "assets/*", "target/*"]
 

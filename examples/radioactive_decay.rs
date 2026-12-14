@@ -1,10 +1,11 @@
 //! Example 2: Radioaktiver Zerfall mit Hintergrundstrahlung (Weighted Least Squares).
 //!
-//! Modell: $N(t) = N_0 \cdot e^{-\lambda t} + B$
+//! Modell: `N(t) = N0 * exp(-lambda * t) + B`
 //! - Nutzt die **automatische numerische Jacobi-Matrix** aus `FitModel`.
-//! - Nutzt **Weighted Least Squares** mit Poisson-Zählunsicherheit $\sigma_i = \sqrt{N_i}$
-//!   sowie einem bewusst gestörten Messpunkt (Ausreißer mit großem $\sigma_i$).
-//! - Berechnet die Halbwertszeit $t_{1/2} = \frac{\ln(2)}{\lambda}$ inkl. Fehlerfortpflanzung.
+//! - Nutzt **Weighted Least Squares** mit Poisson-Zählunsicherheit `sigma_i = sqrt(N_i)`
+//!   sowie einem bewusst gestörten Messpunkt (Ausreißer mit großem `sigma_i`).
+//! - Liest nach dem Fit die gespeicherten Daten und Unsicherheiten via `result.x()`,
+//!   `result.y()` und `result.inv_sigmas()` ohne `.clone()` für Diagnose und Plot aus.
 //!
 //! Ausführen mit: `cargo run --example radioactive_decay`
 
@@ -13,18 +14,20 @@ use chifit::nalgebra::{DVector, SVector};
 use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
 
 /// 3-Parameter-Zerfallsmodell: `N(t) = N0 * exp(-lambda * t) + B`
-/// Parameter: `[N0, lambda, B]`
+///
+/// Parameter-Layout: `[N0, lambda, B]`
 struct RadioactiveDecayModel;
 
-impl FitModel<3> for RadioactiveDecayModel {
-    fn eval(&self, t: f64, p: &SVector<f64, 3>) -> f64 {
+impl FitModel<f64, 3> for RadioactiveDecayModel {
+    /// Wertet die erwartete Zählrate zum Zeitpunkt `t` aus.
+    fn eval(&self, t: &f64, p: &SVector<f64, 3>) -> f64 {
         let (n0, lambda, background) = (p[0], p[1], p[2]);
         n0 * (-lambda * t).exp() + background
     }
     // `jacobian_row` wird bewusst NICHT implementiert -> nutzt zentrale Finite Differenzen.
 }
 
-/// Einfache Box-Muller-Transformation für standardnormalverteiltes Rauschen N(0, 1).
+/// Einfache Box-Muller-Transformation für standardnormalverteiltes Rauschen `N(0, 1)`.
 fn rand_normal() -> f64 {
     let u1 = rand::random::<f64>().max(f64::EPSILON);
     let u2 = rand::random::<f64>();
@@ -32,7 +35,9 @@ fn rand_normal() -> f64 {
 }
 
 fn main() {
+    // --------------------------------------------------------
     // 1. Synthetische Zählraten über 60 Minuten erzeugen (1 Messung pro Minute)
+    // --------------------------------------------------------
     let num_points = 60;
     let t_vals: Vec<f64> = (0..num_points).map(|i| i as f64).collect();
 
@@ -47,7 +52,7 @@ fn main() {
     let mut sigmas = Vec::with_capacity(num_points);
 
     for &t in &t_vals {
-        let exact = RadioactiveDecayModel.eval(t, &SVector::from_column_slice(&true_params));
+        let exact = RadioactiveDecayModel.eval(&t, &SVector::from_column_slice(&true_params));
         // Poisson-Statistik: Varianz == Erwartungswert -> sigma = sqrt(N)
         let sigma = exact.sqrt();
         let noisy = (exact + rand_normal() * sigma).max(1.0);
@@ -56,16 +61,19 @@ fn main() {
         sigmas.push(noisy.sqrt());
     }
 
-    // Bewusster Messausreißer bei t = 25 min (z. B. kosmischer Schauer / Detektor-Glitch)
+    // Bewusster Messausreißer bei t = 25 min (z. B. Detektor-Glitch)
     // mit bekannt hoher Unsicherheit -> WLS ignoriert diesen Punkt weitgehend.
     counts[25] += 450.0;
     sigmas[25] = 500.0;
 
+    // --------------------------------------------------------
     // 2. Gewichtetes Problem erstellen (`W = Weighted`)
+    // --------------------------------------------------------
+    // Alle drei Vektoren wandern ohne `.clone()` in `problem` bzw. `result`.
     let problem = GenericFitProblem::new(
         RadioactiveDecayModel,
-        DVector::from_vec(t_vals.clone()),
-        DVector::from_vec(counts.clone()),
+        t_vals,
+        DVector::from_vec(counts),
         [800.0, 0.05, 10.0], // Grobe Startschätzung
     )
     .with_uncertainties(&DVector::from_vec(sigmas))
@@ -82,7 +90,9 @@ fn main() {
         report.termination
     );
 
+    // --------------------------------------------------------
     // 3. Ergebnisse, Chi^2 und Halbwertszeit ausgeben
+    // --------------------------------------------------------
     println!("--- Radioactive Decay Fit (Weighted Least Squares) ---");
     println!("Auswertungen: {}\n", report.number_of_evaluations);
 
@@ -115,7 +125,31 @@ fn main() {
         );
     }
 
-    // 4. Plot mit cartesius
+    // --------------------------------------------------------
+    // 4. Anwendung von `result.inv_sigmas()`: Ausreißer & Pull-Residuen prüfen
+    // --------------------------------------------------------
+    println!("\n--- Punkte mit hoher Unsicherheit (sigma > 50) ---");
+    for ((&t, &y), &inv_s) in result
+        .x()
+        .iter()
+        .zip(result.y().iter())
+        .zip(result.inv_sigmas().iter())
+    {
+        let sigma = 1.0 / inv_s;
+        if sigma > 50.0 {
+            // Gewichtetes Residuum (Pull): (y - y_fit) / sigma = (y - y_fit) * inv_s
+            let pull = (y - result.predict(&t)) * inv_s;
+            println!(
+                "t = {:4.1} min: y = {:7.1} ± {:5.1} (Pull = {:+.2} sigma)",
+                t, y, sigma, pull
+            );
+        }
+    }
+
+    // --------------------------------------------------------
+    // 5. Plot mit cartesius (inkl. ±1-Sigma-Band & Ausreißer-Highlight)
+    // --------------------------------------------------------
+    // Messpunkte einfärben: reguläre Punkte grau, hochunsichere Ausreißer orange
     let raw_series = Series::new(
         "Measured Counts",
         SeriesStyle::Scatter {
@@ -124,12 +158,65 @@ fn main() {
             color: None,
         },
     )
-    .with_points(t_vals.iter().zip(counts.iter()).map(|(&t, &c)| {
-        PointData::new(t as f32, c as f32)
-            .with_radius(3)
-            .with_color(120, 120, 120)
-    }));
+    .with_points(
+        result
+            .x()
+            .iter()
+            .zip(result.y().iter())
+            .zip(result.inv_sigmas().iter())
+            .map(|((&t, &c), &inv_s)| {
+                let sigma = 1.0 / inv_s;
+                let (r, g, b) = if sigma > 50.0 {
+                    (255, 140, 0) // Ausreißer mit großem sigma hervorheben
+                } else {
+                    (120, 120, 120)
+                };
+                PointData::new(t as f32, c as f32)
+                    .with_radius(if sigma > 50.0 { 5 } else { 3 })
+                    .with_color(r, g, b)
+            }),
+    );
 
+    // Obere (+1 sigma) und untere (-1 sigma) Unsicherheitsgrenze der Messwerte
+    let upper_sigma_series = Series::new(
+        "+1σ Uncertainty",
+        SeriesStyle::Line {
+            width: 1,
+            color: Some([190, 190, 190]),
+        },
+    )
+    .with_points(
+        result
+            .x()
+            .iter()
+            .zip(result.y().iter())
+            .zip(result.inv_sigmas().iter())
+            .map(|((&t, &c), &inv_s)| {
+                let sigma = 1.0 / inv_s;
+                PointData::new(t as f32, (c + sigma) as f32).with_color(190, 190, 190)
+            }),
+    );
+
+    let lower_sigma_series = Series::new(
+        "-1σ Uncertainty",
+        SeriesStyle::Line {
+            width: 1,
+            color: Some([190, 190, 190]),
+        },
+    )
+    .with_points(
+        result
+            .x()
+            .iter()
+            .zip(result.y().iter())
+            .zip(result.inv_sigmas().iter())
+            .map(|((&t, &c), &inv_s)| {
+                let sigma = 1.0 / inv_s;
+                PointData::new(t as f32, (c - sigma) as f32).with_color(190, 190, 190)
+            }),
+    );
+
+    // Gefittete Zerfallskurve
     let fit_series = Series::new(
         "Weighted Decay Fit",
         SeriesStyle::Line {
@@ -139,13 +226,18 @@ fn main() {
     )
     .with_points((0..300).map(|i| {
         let t = (i as f64 / 300.0) * 60.0;
-        PointData::new(t as f32, result.predict(t) as f32)
+        PointData::new(t as f32, result.predict(&t) as f32)
             .with_radius(2)
             .with_color(0, 120, 255)
     }));
 
     let chart = SingleChart::new("Radioactive Decay (Weighted Least Squares)")
-        .series(vec![raw_series, fit_series])
+        .series(vec![
+            upper_sigma_series,
+            lower_sigma_series,
+            raw_series,
+            fit_series,
+        ])
         .x_label("Time (min)")
         .y_label("Counts")
         .try_with_x_range(-2.0, 62.0)

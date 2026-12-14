@@ -20,9 +20,9 @@ use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
 /// - `p[4]` (`C`): Vertikaler Offset
 struct DampedSineModel;
 
-impl FitModel<5> for DampedSineModel {
+impl FitModel<f64, 5> for DampedSineModel {
     /// Wertet die gedämpfte Schwingung zum Zeitpunkt `t` aus.
-    fn eval(&self, t: f64, p: &SVector<f64, 5>) -> f64 {
+    fn eval(&self, t: &f64, p: &SVector<f64, 5>) -> f64 {
         let (amp, gamma, omega, phi, offset) = (p[0], p[1], p[2], p[3], p[4]);
         amp * (-gamma * t).exp() * (omega * t + phi).sin() + offset
     }
@@ -42,7 +42,7 @@ fn main() {
     let y_vals: Vec<f64> = t_vals
         .iter()
         .map(|&t| {
-            let exact = DampedSineModel.eval(t, &true_vec);
+            let exact = DampedSineModel.eval(&t, &true_vec);
             // Leichtes gleichverteiltes Messrauschen hinzufügen
             exact + (rand::random::<f64>() - 0.5) * 0.15
         })
@@ -57,8 +57,8 @@ fn main() {
 
     let problem = GenericFitProblem::new(
         DampedSineModel,
-        DVector::from_vec(t_vals.clone()),
-        DVector::from_vec(y_vals.clone()),
+        t_vals,
+        DVector::from_vec(y_vals),
         initial_guess,
     );
 
@@ -115,7 +115,7 @@ fn main() {
             color: None,
         },
     )
-    .with_points(t_vals.iter().zip(y_vals.iter()).map(|(&t, &y)| {
+    .with_points(result.x().iter().zip(result.y().iter()).map(|(&t, &y)| {
         PointData::new(t as f32, y as f32)
             .with_radius(3)
             .with_color(140, 140, 140)
@@ -131,7 +131,7 @@ fn main() {
     )
     .with_points((0..400).map(|i| {
         let t = (i as f64 / 400.0) * 10.0;
-        PointData::new(t as f32, result.predict(t) as f32)
+        PointData::new(t as f32, result.predict(&t) as f32)
             .with_radius(2)
             .with_color(0, 180, 90)
     }));

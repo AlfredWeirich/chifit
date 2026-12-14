@@ -13,8 +13,8 @@ use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
 /// Parameter: `[R, m, c, A, mu, sigma]`
 struct OpticalFiberModel;
 
-impl FitModel<6> for OpticalFiberModel {
-    fn eval(&self, x: f64, p: &SVector<f64, 6>) -> f64 {
+impl FitModel<f64, 6> for OpticalFiberModel {
+    fn eval(&self, x: &f64, p: &SVector<f64, 6>) -> f64 {
         let (r_coeff, m, c, amp, mu, sigma) = (p[0], p[1], p[2], p[3], p[4], p[5]);
         let rayleigh = r_coeff / x.powi(4);
         let linear = m * x + c;
@@ -23,7 +23,7 @@ impl FitModel<6> for OpticalFiberModel {
     }
 
     /// Analytische Jacobi-Zeile für maximale Geschwindigkeit.
-    fn jacobian_row(&self, x: f64, p: &SVector<f64, 6>) -> Option<[f64; 6]> {
+    fn jacobian_row(&self, x: &f64, p: &SVector<f64, 6>) -> Option<[f64; 6]> {
         let (amp, mu, sigma) = (p[3], p[4], p[5]);
         if sigma.abs() < f64::EPSILON {
             return None;
@@ -33,7 +33,7 @@ impl FitModel<6> for OpticalFiberModel {
 
         Some([
             1.0 / x.powi(4),
-            x,
+            *x,
             1.0,
             exp_term,
             amp * exp_term * (z / sigma),
@@ -59,7 +59,7 @@ fn main() {
     let y_vals: Vec<f64> = x_vals
         .iter()
         .map(|&x| {
-            let exact = OpticalFiberModel.eval(x, &SVector::from_column_slice(&true_params));
+            let exact = OpticalFiberModel.eval(&x, &SVector::from_column_slice(&true_params));
             exact + (rand::random::<f64>() - 0.5) * 0.3
         })
         .collect();
@@ -67,8 +67,8 @@ fn main() {
     // 2. Ungewichtetes Problem erstellen (`W = Unweighted`, 0 Bytes Overhead)
     let problem = GenericFitProblem::new(
         OpticalFiberModel,
-        DVector::from_vec(x_vals.clone()),
-        DVector::from_vec(y_vals.clone()),
+        x_vals,
+        DVector::from_vec(y_vals),
         [0.5, 0.5, 0.0, 1.0, 1.4, 0.1],
     );
 
@@ -118,7 +118,7 @@ fn main() {
             color: None,
         },
     )
-    .with_points(x_vals.iter().zip(y_vals.iter()).map(|(&x, &y)| {
+    .with_points(result.x().iter().zip(result.y().iter()).map(|(&x, &y)| {
         PointData::new(x as f32, y as f32)
             .with_radius(3)
             .with_color(150, 150, 150)
@@ -133,7 +133,7 @@ fn main() {
     )
     .with_points((0..300).map(|i| {
         let x = 0.8 + (i as f64 / 300.0) * 1.2;
-        PointData::new(x as f32, result.predict(x) as f32)
+        PointData::new(x as f32, result.predict(&x) as f32)
             .with_radius(2)
             .with_color(255, 0, 0)
     }));

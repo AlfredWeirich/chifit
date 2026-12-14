@@ -11,6 +11,8 @@ A generic, zero-cost **Levenberg-Marquardt** non-linear least squares curve-fitt
 ## Features
 
 - **Compile-Time Parameter Sizing (`const N: usize`)**: Parameter vectors (`SVector<f64, N>`) and normal matrices (J<sup>T</sup>J) are stack-allocated with zero heap overhead.
+- **Generic Input Domain (`FitModel<X, N>`)**: Use `f64` for standard 1D curve fitting (`FitModel<f64, N>`), or pass any custom `enum` or `struct` for **multi-channel**, **multi-dimensional**, and **global fitting** across coupled datasets.
+- **multi-dimensional**, and **global fitting** across coupled datasets.
 - **Zero-Cost Weighting (WLS)**: Uses a typestate strategy (`Unweighted` vs. `Weighted`). `Unweighted` is a Zero-Sized Type (0 bytes) whose scaling methods compile away completely—no branches or redundant multiplications in the solver hot loop.
 - **Automatic or Analytical Jacobians**: Implement only `FitModel::eval` to get central finite-difference derivatives out of the box, or override `FitModel::jacobian_row` for maximum speed and precision.
 - **Built-in Fit Statistics**: Compute the parameter covariance matrix **C**, 1σ standard errors, and reduced chi-squared (χ<sup>2</sup><sub>ν</sub>) at the optimum via stack-allocated Cholesky decomposition.
@@ -21,14 +23,14 @@ Add `chifit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chifit = "0.2"
+chifit = "0.3"
 ```
 
 ## Quick Start
 
 ### 1. Define a Model
 
-Implement `FitModel<N>` for your mathematical function. For a 3-parameter exponential decay `N(t) = N₀ · exp(-λ · t) + B`:
+Implement `FitModel<X, N>` for your mathematical function. For standard 1D curve fitting (`X = f64`), here is a 3-parameter exponential decay `N(t) = N₀ · exp(-λ · t) + B`:
 
 ```rust
 use chifit::nalgebra::{DVector, SVector};
@@ -36,10 +38,10 @@ use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
 
 struct DecayModel;
 
-impl FitModel<3> for DecayModel {
-    fn eval(&self, t: f64, p: &SVector<f64, 3>) -> f64 {
+impl FitModel<f64, 3> for DecayModel {
+    fn eval(&self, t: &f64, p: &SVector<f64, 3>) -> f64 {
         let (n0, lambda, background) = (p[0], p[1], p[2]);
-        n0 * (-lambda * t).exp() + background
+        n0 * (-lambda * *t).exp() + background
     }
     // `jacobian_row` is optional — defaults to central finite differences.
 }
@@ -49,7 +51,7 @@ impl FitModel<3> for DecayModel {
 
 ```rust
 fn main() {
-    let t = DVector::from_vec(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    let t = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
     let y = DVector::from_vec(vec![102.0, 63.0, 41.0, 28.0, 21.0, 17.0]);
     let sigma_y = y.map(|v| v.sqrt()); // Poisson counting uncertainties
 
@@ -78,17 +80,89 @@ fn main() {
 }
 ```
 
+## Multi-Channel & Global Fitting
+
+Because `FitModel<X, N>` is generic over the input type `X`, each observation can carry metadata identifying which channel, observable, or dataset it belongs to. This allows rows of the Jacobian matrix **J** to have different mathematical forms or sparse zero entries while sharing parameters across channels.
+
+### Example: Fitting Coupled Real & Imaginary Channels
+
+Consider electrochemical impedance spectroscopy of a parallel RC circuit (`p = [R, C]`), where each angular frequency `ω` produces two coupled observables with distinct formulas:
+
+- **Real part:** `Re(ω) = R / (1 + (ω · R · C)²)`
+- **Imaginary part:** `Im(ω) = -ω · R² · C / (1 + (ω · R · C)²)`
+
+```rust
+use chifit::nalgebra::{DVector, SVector};
+use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
+
+#[derive(Clone, Copy)]
+enum ImpedanceChannel {
+    Real(f64), // angular frequency ω
+    Imag(f64), // angular frequency ω
+}
+
+struct RcImpedanceModel;
+
+impl FitModel<ImpedanceChannel, 2> for RcImpedanceModel {
+    fn eval(&self, x: &ImpedanceChannel, p: &SVector<f64, 2>) -> f64 {
+        let (r, c) = (p[0], p[1]);
+        match *x {
+            ImpedanceChannel::Real(omega) => {
+                let denom = 1.0 + (omega * r * c).powi(2);
+                r / denom
+            }
+            ImpedanceChannel::Imag(omega) => {
+                let denom = 1.0 + (omega * r * c).powi(2);
+                -(omega * r * r * c) / denom
+            }
+        }
+    }
+}
+
+fn fit_impedance() {
+    let frequencies = [10.0, 100.0, 1_000.0, 10_000.0];
+    let mut x_data = Vec::new();
+    let mut y_data = Vec::new();
+
+    // True values: R = 100.0 Ω, C = 1.0 µF
+    let true_p = SVector::from_column_slice(&[100.0, 1e-6]);
+    for &w in &frequencies {
+        let re = ImpedanceChannel::Real(w);
+        let im = ImpedanceChannel::Imag(w);
+        x_data.push(re);
+        y_data.push(RcImpedanceModel.eval(&re, &true_p));
+        x_data.push(im);
+        y_data.push(RcImpedanceModel.eval(&im, &true_p));
+    }
+
+    // `X = ImpedanceChannel` and `N = 2` are inferred automatically
+    let problem = GenericFitProblem::new(
+        RcImpedanceModel,
+        x_data,
+        DVector::from_vec(y_data),
+        [80.0, 2e-6],
+    );
+
+    let (result, report) = LevenbergMarquardt::new().minimize(problem);
+    assert!(report.termination.was_successful());
+    println!("Fitted R = {:.2} Ω, C = {:.3e} F", result.params()[0], result.params()[1]);
+}
+```
+
+The same pattern extends directly to **multi-dimensional surfaces** (`X = (f64, f64)`) and **global fitting** (`X = DatasetId(f64)`), where dataset-specific parameters naturally produce `0.0` entries in the Jacobian rows of other datasets.
+
 ## Providing an Analytical Jacobian
 
 For performance-critical fits or models with steep gradients, override `jacobian_row` to avoid `2N` extra model evaluations per data point:
 
 ```rust
-impl FitModel<3> for DecayModel {
-    fn eval(&self, t: f64, p: &SVector<f64, 3>) -> f64 {
-        p[0] * (-p[1] * t).exp() + p[2]
+impl FitModel<f64, 3> for DecayModel {
+    fn eval(&self, t: &f64, p: &SVector<f64, 3>) -> f64 {
+        p[0] * (-p[1] * *t).exp() + p[2]
     }
 
-    fn jacobian_row(&self, t: f64, p: &SVector<f64, 3>) -> Option<[f64; 3]> {
+    fn jacobian_row(&self, t: &f64, p: &SVector<f64, 3>) -> Option<[f64; 3]> {
+        let t = *t;
         let e = (-p[1] * t).exp();
         Some([
             e,             // d/dN0
@@ -103,9 +177,9 @@ impl FitModel<3> for DecayModel {
 
 To minimize the error between your model and the measured data, the Levenberg-Marquardt algorithm needs to know **which direction** and **how far** to adjust each parameter. That is the job of the **Jacobian matrix** (**J**).
 
-You can think of **J** as a sensitivity table with one row per data point and one column per model parameter:
+You can think of **J** as a sensitivity table with one row per observation and one column per model parameter:
 
-- **Row `i`** corresponds to the `i`-th data point (`xᵢ`).
+- **Row `i`** corresponds to the `i`-th observation (`xᵢ`).
 - **Column `j`** corresponds to the `j`-th parameter (`pⱼ`).
 - **Entry `J[i, j]`** is the partial derivative `∂f(xᵢ, p) / ∂pⱼ` — it tells the solver how much the predicted value at `xᵢ` changes if you nudge parameter `pⱼ` by a tiny amount.
 
@@ -118,7 +192,7 @@ In `chifit`, you do **not** have to derive the Jacobian by hand:
 - **Automatic by default (Central Finite Differences):** If you only implement `FitModel::eval`, `chifit` automatically approximates every partial derivative numerically by evaluating your model slightly above and below each parameter:
   `∂f / ∂pⱼ ≈ (f(x, p + h·eⱼ) - f(x, p - h·eⱼ)) / (2h)`
   This is accurate enough for most curve-fitting tasks and lets you prototype new models in seconds.
-- **Analytical override (Maximum Performance):** Because numerical differentiation requires `2N` extra `eval` calls per data point, you can optionally override `FitModel::jacobian_row` with exact analytical derivatives. This typically speeds up convergence and avoids finite-difference rounding errors on very steep or sensitive models.
+- **Analytical override (Maximum Performance):** Because numerical differentiation requires `2N` extra `eval` calls per observation, you can optionally override `FitModel::jacobian_row` with exact analytical derivatives. This typically speeds up convergence and avoids finite-difference rounding errors on very steep or sensitive models.
 
 ### Concrete Example: The Optical Fiber Model
 
@@ -168,7 +242,7 @@ Notice that columns **0–2** do not depend on `R`, `m`, or `c` at all (the mode
 
 ## Examples
 
-The repository includes two plotting examples using `cartesius`:
+The repository includes plotting examples using `cartesius`:
 
 ```bash
 # 6-parameter optical fiber attenuation fit (unweighted, analytical Jacobian)
@@ -178,19 +252,12 @@ cargo run --example optical_fiber
 cargo run --example radioactive_decay
 ```
 
-## Current Scope & Limitations
+## Architectural Scope
 
-`chifit` is currently designed specifically for **1D scalar curve fitting** (`y = f(x, p)` where `x: f64` and `y: f64`). Because every data point is evaluated by the same scalar model, every row of the Jacobian matrix shares the same structural layout.
+While `chifit` supports arbitrary input domains (`X`), dense multi-channel models, and global fits, keep the following design boundaries in mind:
 
-The following use cases are **not** supported out of the box in the current version:
-
-- **Multi-dimensional inputs (`x ∈ ℝᵈ`)**: Surface or volume fitting such as `z = f(x, y, p)`.
-- **Multi-channel / vector-valued outputs**: Fitting coupled observables simultaneously (for example, the real and imaginary parts of complex impedance `Z(ω) = Re(ω) + i·Im(ω)`).
-- **Global fitting across multiple datasets**: Fitting several curves at once with a mix of shared global parameters and dataset-specific local parameters.
-- **Sparse Jacobian structures**: `chifit` uses dense `nalgebra` matrices (`OMatrix`), so it is not suited for large-scale sparse problems such as bundle adjustment or SLAM.
-- **Built-in parameter bounds**: Parameters are unconstrained during optimization (though positivity or interval bounds can typically be enforced via smooth reparameterization inside `eval`).
-
-> **Outlook:** Generalizing `FitModel` over a generic input type `X` (defaulting to `X = f64`) is a natural next step to support multi-dimensional, multi-channel, and global fitting while preserving the zero-cost 1D `f64` fast path.
+- **Dense Jacobian representation**: `chifit` stores **J** as a dense `nalgebra::OMatrix`. This is fast for typical curve-fitting and multi-channel problems (tens to hundreds of parameters), but not suited for large-scale sparse problems such as bundle adjustment or SLAM with thousands of variables.
+- **Unconstrained optimization**: Parameters are unconstrained during optimization. Positivity or interval bounds (such as `σ > 0` or `R ≥ 0`) can be enforced via smooth reparameterization inside `eval` (for example, optimizing `ln(σ)` and computing `p[j].exp()`).
 
 ## License
 

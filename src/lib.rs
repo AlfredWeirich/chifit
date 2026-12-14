@@ -1,34 +1,31 @@
 //! Generische, Zero-Cost Levenberg-Marquardt Curve-Fitting Library.
 //!
-//! # Kernkonzepte
-//! - **`FitModel<const N: usize>`**: Trait für beliebige Modelle mit `N` Parametern
-//!   (Stack-allokierte `SVector<f64, N>`). Enthält eine numerische Default-Jacobi-Matrix,
-//!   die bei Bedarf analytisch überschrieben werden kann.
-//! - **`Weighting` (`Unweighted` / `Weighted`)**: Zero-Cost-Abstraktion für ungewichtete
-//!   und gewichtete Fits (Weighted Least Squares). `Unweighted` ist ein Zero-Sized Type (0 Bytes),
-//!   der im Hot-Loop vollständig wegoptimiert wird.
-//! - **`FitStatistics<N>`**: Berechnung der Kovarianzmatrix, 1-Sigma-Standardfehler und des
-//!   reduzierten Chi-Quadrat-Werts $\chi^2_\nu$ via Stack-allokierter Cholesky-Zerlegung.
+//! Unterstützt sowohl klassisches 1D-Curve-Fitting (`X = f64`) als auch
+//! Multi-Channel- und Global-Fitting über beliebige Eingabetypen `X`.
 
 use levenberg_marquardt::LeastSquaresProblem;
 use nalgebra::base::storage::Owned;
 use nalgebra::{Const, DVector, Dyn, OMatrix, OVector, SMatrix, SVector};
 
-// Re-Exports für komfortable Nutzung in Examples und Downstream-Crates.
 pub use levenberg_marquardt::{LevenbergMarquardt, MinimizationReport};
 pub use nalgebra;
 
-/// Trait für beliebige mathematische Modelle mit `N` Parametern.
-pub trait FitModel<const N: usize> {
-    /// Wertet das Modell $f(x, \mathbf{p})$ an der Stelle `x` aus.
-    fn eval(&self, x: f64, params: &SVector<f64, N>) -> f64;
+/// Trait für mathematische Modelle mit Eingabetyp `X` und `N` Parametern.
+///
+/// - Standardmäßig ist `X = f64` für klassisches 1D-Curve-Fitting.
+/// - Für Multi-Channel- oder Global-Fitting kann `X` ein beliebiges `enum`
+///   oder `struct` sein (z. B. `(Channel, f64)`).
+pub trait FitModel<X = f64, const N: usize = 1> {
+    /// Wertet das Modell `f(x, p)` für den Datenpunkt `x` aus.
+    fn eval(&self, x: &X, params: &SVector<f64, N>) -> f64;
 
-    /// Berechnet eine Zeile der **ungewichteten** Jacobi-Matrix an der Stelle `x`.
+    /// Berechnet eine Zeile der **ungewichteten** Jacobi-Matrix für den Datenpunkt `x`.
     ///
     /// # Default-Implementierung
     /// Nutzt zentrale Finite Differenzen mit adaptiver Schrittweite.
-    /// Kann für zeitkritische Modelle analytisch überschrieben werden.
-    fn jacobian_row(&self, x: f64, params: &SVector<f64, N>) -> Option<[f64; N]> {
+    /// Bei Global-Fitting-Modellen liefert diese Default-Implementierung automatisch
+    /// `0.0` für Parameter, die auf den aktuellen Kanal `x` keinen Einfluss haben.
+    fn jacobian_row(&self, x: &X, params: &SVector<f64, N>) -> Option<[f64; N]> {
         const H: f64 = 1e-6;
         let mut row = [0.0; N];
         let mut p_plus = *params;
@@ -55,35 +52,35 @@ pub trait FitModel<const N: usize> {
     }
 }
 
-/// Fehler beim Validieren von Messunsicherheiten ($\sigma_y$).
+/// Fehler beim Validieren von Messunsicherheiten (`sigma_y`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WeightError {
     /// Die Anzahl der Unsicherheiten stimmt nicht mit der Anzahl der Datenpunkte überein.
     LengthMismatch { expected: usize, got: usize },
-    /// Mindestens ein $\sigma_i$ ist $\le 0$, `NaN` oder `inf`.
+    /// Mindestens ein `sigma_i` ist `<= 0`, `NaN` oder `inf`.
     InvalidSigma { index: usize },
 }
 
 /// Fehler bei der statistischen Auswertung nach dem Fit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatsError {
-    /// Nicht genügend Datenpunkte ($N_{\text{data}} \le N_{\text{params}}$).
+    /// Nicht genügend Datenpunkte (`N_data <= N_params`).
     InsufficientDegreesOfFreedom { data_points: usize, params: usize },
     /// Residuen oder Jacobi-Matrix konnten am Optimum nicht ausgewertet werden.
     EvaluationFailed,
-    /// Die Normalmatrix $J^T J$ ist singulär oder nicht positiv definit.
+    /// Die Normalmatrix `J^T * J` ist singulär oder nicht positiv definit.
     SingularNormalMatrix,
 }
 
 /// Strategie-Trait für die Gewichtung von Residuen, Jacobi-Zeilen und Kovarianzmatrix.
 pub trait Weighting {
-    /// Skaliert das i-te Residuum $r_i$.
+    /// Skaliert das i-te Residuum `r_i`.
     fn scale_residual(&self, i: usize, residual: f64) -> f64;
 
     /// Skaliert die i-te Zeile der Jacobi-Matrix in-place.
     fn scale_jacobian_row<const N: usize>(&self, i: usize, row: &mut [f64; N]);
 
-    /// Liefert den Varianz-Skalierungsfaktor $s^2$ für $\mathbf{C} = s^2 (J^T J)^{-1}$.
+    /// Liefert den Varianz-Skalierungsfaktor `s^2` für `C = s^2 * (J^T * J)^-1`.
     fn covariance_scale(&self, reduced_chi_squared: f64) -> f64;
 }
 
@@ -106,7 +103,7 @@ impl Weighting for Unweighted {
     }
 }
 
-/// Speichert vorberechnete Kehrwerte $1 / \sigma_i$ für Weighted Least Squares (WLS).
+/// Speichert vorberechnete Kehrwerte `1 / sigma_i` für Weighted Least Squares (WLS).
 #[derive(Debug, Clone)]
 pub struct Weighted {
     inv_sigma: DVector<f64>,
@@ -132,41 +129,81 @@ impl Weighting for Weighted {
     }
 }
 
+impl Weighted {
+    /// Gibt eine Zero-Cost-Slice-Referenz auf die vorberechneten Kehrwerte `1 / sigma_i` zurück.
+    #[inline]
+    pub fn inv_sigmas(&self) -> &[f64] {
+        self.inv_sigma.as_slice()
+    }
+
+    /// Rekonstruiert die ursprünglichen Messunsicherheiten `sigma_i = 1 / (1 / sigma_i)`.
+    ///
+    /// # Hinweis
+    /// Allokiert einen neuen `DVector<f64>` und führt pro Element eine Division aus
+    /// (kann gegenüber den Eingabewerten um maximal 1 ULP Rundungsfehler abweichen).
+    pub fn sigmas(&self) -> DVector<f64> {
+        self.inv_sigma.map(|inv| 1.0 / inv)
+    }
+}
+
+/// Zusätzliche Getter ausschließlich für gewichtete Optimierungsprobleme (`W = Weighted`).
+impl<M, X, const N: usize> GenericFitProblem<M, X, Weighted, N>
+where
+    M: FitModel<X, N>,
+{
+    /// Gibt die vorberechneten Gewichte `1 / sigma_i` als Slice zurück (ohne Allokation).
+    #[inline]
+    pub fn inv_sigmas(&self) -> &[f64] {
+        self.weighting.inv_sigmas()
+    }
+
+    /// Gibt die Messunsicherheiten `sigma_y` als neuen `DVector<f64>` zurück,
+    /// z. B. zum Zeichnen von Fehlerbalken nach dem Fit.
+    pub fn sigmas(&self) -> DVector<f64> {
+        self.weighting.sigmas()
+    }
+}
+
 /// Statistische Auswertung eines konvergierten Fits.
 #[derive(Debug, Clone)]
 pub struct FitStatistics<const N: usize> {
-    /// Geschätzte Parameter-Kovarianzmatrix $\mathbf{C} \in \mathbb{R}^{N \times N}$.
+    /// Geschätzte Parameter-Kovarianzmatrix `C` (N x N, Stack-allokiert).
     pub covariance: SMatrix<f64, N, N>,
-    /// 1-Sigma-Standardfehler der Parameter: $\sigma_{p_j} = \sqrt{C_{j,j}}$.
+    /// 1-Sigma-Standardfehler der Parameter: `sqrt(C[j, j])`.
     pub std_errors: SVector<f64, N>,
-    /// Reduziertes Chi-Quadrat $\chi^2_\nu = \frac{\|\mathbf{r}\|_2^2}{\text{dof}}$.
+    /// Reduziertes Chi-Quadrat `||r||^2 / dof`.
     pub reduced_chi_squared: f64,
-    /// Freiheitsgrade: $\text{dof} = N_{\text{data}} - N_{\text{params}}$.
+    /// Freiheitsgrade: `N_data - N_params`.
     pub dof: usize,
 }
 
 /// Generischer Adapter zwischen einem [`FitModel`] und dem `levenberg_marquardt`-Solver.
-pub struct GenericFitProblem<M, const N: usize, W = Unweighted>
+///
+/// - `M`: Das konkrete Modell
+/// - `X`: Eingabetyp der Datenpunkte (Default: `f64`)
+/// - `W`: Gewichtungsstrategie (Default: [`Unweighted`])
+/// - `N`: Anzahl der zu optimierenden Parameter (Compile-Zeit-Konstante)
+pub struct GenericFitProblem<M, X = f64, W = Unweighted, const N: usize = 1>
 where
-    M: FitModel<N>,
+    M: FitModel<X, N>,
     W: Weighting,
 {
     model: M,
-    x: DVector<f64>,
+    x: Vec<X>,
     y: DVector<f64>,
     weighting: W,
     params: SVector<f64, N>,
 }
 
-impl<M, const N: usize> GenericFitProblem<M, N, Unweighted>
+impl<M, X, const N: usize> GenericFitProblem<M, X, Unweighted, N>
 where
-    M: FitModel<N>,
+    M: FitModel<X, N>,
 {
-    /// Erstellt ein **ungewichtetes** Optimierungsproblem.
+    /// Erstellt ein **ungewichtetes** Optimierungsproblem für beliebige Eingabetypen `X`.
     ///
     /// # Panics
     /// Panikt, wenn `x` und `y` unterschiedlich lang sind.
-    pub fn new(model: M, x: DVector<f64>, y: DVector<f64>, initial_guess: [f64; N]) -> Self {
+    pub fn new(model: M, x: Vec<X>, y: DVector<f64>, initial_guess: [f64; N]) -> Self {
         assert_eq!(x.len(), y.len(), "x und y müssen gleich lang sein");
         Self {
             model,
@@ -181,7 +218,7 @@ where
     pub fn with_uncertainties(
         self,
         sigma_y: &DVector<f64>,
-    ) -> Result<GenericFitProblem<M, N, Weighted>, WeightError> {
+    ) -> Result<GenericFitProblem<M, X, Weighted, N>, WeightError> {
         if sigma_y.len() != self.y.len() {
             return Err(WeightError::LengthMismatch {
                 expected: self.y.len(),
@@ -207,9 +244,9 @@ where
     }
 }
 
-impl<M, const N: usize, W> GenericFitProblem<M, N, W>
+impl<M, X, W, const N: usize> GenericFitProblem<M, X, W, N>
 where
-    M: FitModel<N>,
+    M: FitModel<X, N>,
     W: Weighting,
 {
     /// Gibt die aktuell (oder final) gefitteten Parameter zurück.
@@ -217,21 +254,20 @@ where
         &self.params
     }
 
-    /// Wertet das Modell mit den aktuellen Parametern an der Stelle `x` aus.
-    pub fn predict(&self, x: f64) -> f64 {
+    /// Wertet das Modell mit den aktuellen Parametern für den Eingabepunkt `x` aus.
+    pub fn predict(&self, x: &X) -> f64 {
         self.model.eval(x, &self.params)
     }
 
-    /// Berechnet Kovarianzmatrix, 1-Sigma-Standardfehler und $\chi^2_\nu$ am Optimum.
+    /// Berechnet Kovarianzmatrix, 1-Sigma-Standardfehler und reduziertes Chi-Quadrat am Optimum.
     pub fn fit_statistics(&self) -> Result<FitStatistics<N>, StatsError> {
         let data_points = self.x.len();
-        let dof = data_points
-            .checked_sub(N)
-            .filter(|&d| d > 0)
-            .ok_or(StatsError::InsufficientDegreesOfFreedom {
+        let dof = data_points.checked_sub(N).filter(|&d| d > 0).ok_or(
+            StatsError::InsufficientDegreesOfFreedom {
                 data_points,
                 params: N,
-            })?;
+            },
+        )?;
 
         let residuals = self.residuals().ok_or(StatsError::EvaluationFailed)?;
         let jac = self.jacobian().ok_or(StatsError::EvaluationFailed)?;
@@ -255,16 +291,23 @@ where
             dof,
         })
     }
+}
 
+/// Spezialisierte Hilfsmethoden ausschließlich für klassisches 1D-Fitting (`X = f64`).
+impl<M, W, const N: usize> GenericFitProblem<M, f64, W, N>
+where
+    M: FitModel<f64, N>,
+    W: Weighting,
+{
     /// Sucht per gleichmäßigem Grid-Search im Intervall `[start, end]` das Minimum
-    /// der gefitteten Kurve.
+    /// der gefitteten 1D-Kurve.
     pub fn find_min(&self, start: f64, end: f64, steps: usize) -> (f64, f64) {
         let mut min_val = f64::MAX;
         let mut min_x = start;
 
         for i in 0..steps {
             let x = start + (end - start) * (i as f64 / steps as f64);
-            let y = self.predict(x);
+            let y = self.predict(&x);
             if y < min_val {
                 min_val = y;
                 min_x = x;
@@ -274,9 +317,28 @@ where
     }
 }
 
-impl<M, const N: usize, W> LeastSquaresProblem<f64, Dyn, Const<N>> for GenericFitProblem<M, N, W>
+impl<M, X, W, const N: usize> GenericFitProblem<M, X, W, N>
 where
-    M: FitModel<N>,
+    M: FitModel<X, N>,
+    W: Weighting,
+{
+    /// Gibt eine Slice-Referenz auf die gespeicherten Eingabedaten `x` zurück.
+    #[inline]
+    pub fn x(&self) -> &[X] {
+        &self.x
+    }
+
+    /// Gibt eine Slice-Referenz auf die gespeicherten Messwerte `y` zurück.
+    #[inline]
+    pub fn y(&self) -> &[f64] {
+        self.y.as_slice()
+    }
+}
+
+impl<M, X, W, const N: usize> LeastSquaresProblem<f64, Dyn, Const<N>>
+    for GenericFitProblem<M, X, W, N>
+where
+    M: FitModel<X, N>,
     W: Weighting,
 {
     type ParameterStorage = Owned<f64, Const<N>>;
@@ -296,7 +358,7 @@ where
         let mut residuals = DVector::zeros(rows);
 
         for i in 0..rows {
-            let pred = self.model.eval(self.x[i], &self.params);
+            let pred = self.model.eval(&self.x[i], &self.params);
             if !pred.is_finite() {
                 return None;
             }
@@ -311,7 +373,7 @@ where
         let mut jac = OMatrix::<f64, Dyn, Const<N>>::zeros(rows);
 
         for i in 0..rows {
-            let mut row = self.model.jacobian_row(self.x[i], &self.params)?;
+            let mut row = self.model.jacobian_row(&self.x[i], &self.params)?;
             self.weighting.scale_jacobian_row(i, &mut row);
 
             for (j, &val) in row.iter().enumerate() {
