@@ -420,9 +420,9 @@ dependencies = [
 
 [[package]]
 name = "cartesius"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97309746623dbf668a732fa4f86f12a600a41f9e60dfd002289a5dc6a33a809f"
+checksum = "3bfa3d8910efa9a6f06c7605aaf85045c12a6290dbb6bf1f946646e0580243b3"
 dependencies = [
  "bytes",
  "iced",

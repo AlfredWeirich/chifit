@@ -147,11 +147,11 @@ fn main() {
     }
 
     // --------------------------------------------------------
-    // 5. Plot mit cartesius (inkl. ±1-Sigma-Band & Ausreißer-Highlight)
+    // 5. Plot mit cartesius (inkl. vertikaler ±1σ-Fehlerbalken & Ausreißer-Highlight)
     // --------------------------------------------------------
     // Messpunkte einfärben: reguläre Punkte grau, hochunsichere Ausreißer orange
     let raw_series = Series::new(
-        "Measured Counts",
+        "Measured Counts (±1σ)",
         SeriesStyle::Scatter {
             radius: 3,
             filled: true,
@@ -172,47 +172,9 @@ fn main() {
                     (120, 120, 120)
                 };
                 PointData::new(t as f32, c as f32)
+                    .with_y_err(sigma as f32)
                     .with_radius(if sigma > 50.0 { 5 } else { 3 })
                     .with_color(r, g, b)
-            }),
-    );
-
-    // Obere (+1 sigma) und untere (-1 sigma) Unsicherheitsgrenze der Messwerte
-    let upper_sigma_series = Series::new(
-        "+1σ Uncertainty",
-        SeriesStyle::Line {
-            width: 1,
-            color: Some([190, 190, 190]),
-        },
-    )
-    .with_points(
-        result
-            .x()
-            .iter()
-            .zip(result.y().iter())
-            .zip(result.inv_sigmas().iter())
-            .map(|((&t, &c), &inv_s)| {
-                let sigma = 1.0 / inv_s;
-                PointData::new(t as f32, (c + sigma) as f32).with_color(190, 190, 190)
-            }),
-    );
-
-    let lower_sigma_series = Series::new(
-        "-1σ Uncertainty",
-        SeriesStyle::Line {
-            width: 1,
-            color: Some([190, 190, 190]),
-        },
-    )
-    .with_points(
-        result
-            .x()
-            .iter()
-            .zip(result.y().iter())
-            .zip(result.inv_sigmas().iter())
-            .map(|((&t, &c), &inv_s)| {
-                let sigma = 1.0 / inv_s;
-                PointData::new(t as f32, (c - sigma) as f32).with_color(190, 190, 190)
             }),
     );
 
@@ -232,14 +194,10 @@ fn main() {
     }));
 
     let chart = SingleChart::new("Radioactive Decay (Weighted Least Squares)")
-        .series(vec![
-            upper_sigma_series,
-            lower_sigma_series,
-            raw_series,
-            fit_series,
-        ])
+        .series(vec![raw_series, fit_series])
         .x_label("Time (min)")
         .y_label("Counts")
+        .with_y_label_area_size(72)
         .try_with_x_range(-2.0, 62.0)
         .unwrap();
 
