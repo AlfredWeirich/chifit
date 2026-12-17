@@ -6,7 +6,7 @@
 [![Docs.rs](https://docs.rs/chifit/badge.svg)](https://docs.rs/chifit)
 [![License](https://img.shields.io/crates/l/chifit.svg)](#license)
 
-A generic, zero-cost **Levenberg-Marquardt** non-linear least squares curve-fitting library for Rust, built on top of [`levenberg-marquardt`](https://crates.io/crates/levenberg-marquardt) and [`nalgebra`](https://crates.io/crates/nalgebra).
+A generic, zero-cost Levenberg-Marquardt non-linear least squares fitting library for Rust, built on top of [`levenberg-marquardt`](https://crates.io/crates/levenberg-marquardt) and [`nalgebra`](https://crates.io/crates/nalgebra). Supports 1D, 2D, and N-D models (curves, surfaces, and arbitrary domains) as well as coupled multi-channel global fits.
 
 ## Features
 

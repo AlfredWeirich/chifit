@@ -1,7 +1,7 @@
-//! Generische, Zero-Cost Levenberg-Marquardt Curve-Fitting Library.
+//! Generische, Zero-Cost Levenberg-Marquardt Fitting-Library für nichtlineare kleinste Quadrate.
 //!
-//! Unterstützt sowohl klassisches 1D-Curve-Fitting (`X = f64`) als auch
-//! Multi-Channel- und Global-Fitting über beliebige Eingabetypen `X`, gewichtete
+//! Unterstützt 1D-, 2D- und N-D-Modelle (z. B. `f64`, `(f64, f64)`, `[f64; D]`) sowie
+//! gekoppeltes Multi-Channel- und Global-Fitting über beliebige Eingabetypen `X`, gewichtete
 //! Kleinste-Quadrate-Fits (WLS), Kovarianz-Statistiken sowie präzise 1D-Extrema-Suche
 //! ([`GenericFitProblem::find_min`] / [`GenericFitProblem::find_max`] mit Brent-Verfeinerung).
 
@@ -16,6 +16,8 @@ pub use nalgebra;
 /// Trait für mathematische Modelle mit Eingabetyp `X` und `N` Parametern.
 ///
 /// - Standardmäßig ist `X = f64` für klassisches 1D-Curve-Fitting.
+/// - Für 2D- oder N-D-Fitting (z. B. Flächen/Felder) kann `X` ein Tupel, Array oder
+///   Vektor sein (z. B. `(f64, f64)`, `[f64; D]`, `SVector<f64, D>`).
 /// - Für Multi-Channel- oder Global-Fitting kann `X` ein beliebiges `enum`
 ///   oder `struct` sein (z. B. `(Channel, f64)`).
 pub trait FitModel<X = f64, const N: usize = 1> {
