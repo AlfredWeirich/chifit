@@ -1,6 +1,7 @@
 # chifit
 
 ![Optical Fiber Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/master/assets/Optical.png)
+![Gauss 2D Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/master/assets/Gauss_2D.png)
 
 [![Crates.io](https://img.shields.io/crates/v/chifit.svg)](https://crates.io/crates/chifit)
 [![Docs.rs](https://docs.rs/chifit/badge.svg)](https://docs.rs/chifit)
@@ -296,6 +297,9 @@ cargo run --example damped_sine
 
 # 3-parameter complex impedance (EIS) multi-channel fit (weighted, analytical Jacobian)
 cargo run --example impedance_eis
+
+# 7-parameter 2D rotated Gaussian surface fit (weighted, analytical Jacobian, 3D + heatmaps + slices)
+cargo run --example gaussian_2d
 ```
 
 ## Architectural Scope
