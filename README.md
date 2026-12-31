@@ -14,11 +14,12 @@ A generic, zero-cost Levenberg-Marquardt non-linear least squares fitting librar
 
 - **Compile-Time Parameter Sizing (`const N: usize`)**: Parameter vectors (`SVector<f64, N>`) and normal matrices (J<sup>T</sup>J) are stack-allocated with zero heap overhead.
 - **Generic Input Domain (`FitModel<X, N>`)**: Use `f64` for standard 1D curve fitting (`FitModel<f64, N>`), or pass any custom `enum` or `struct` for **multi-channel**, **multi-dimensional**, and **global fitting** across coupled datasets.
-- **Zero-Cost Weighting (WLS)**: Uses a typestate strategy (`Unweighted` vs. `Weighted`). `Unweighted` is a Zero-Sized Type (0 bytes) whose scaling methods compile away completely—no branches or redundant multiplications in the solver hot loop.
-- **Automatic or Analytical Jacobians**: Implement only `FitModel::eval` to get central finite-difference derivatives out of the box, or override `FitModel::jacobian_row` for maximum speed and precision.
-- **Built-in Fit Statistics**: Compute the parameter covariance matrix **C**, 1σ standard errors, and reduced chi-squared (χ<sup>2</sup><sub>ν</sub>) at the optimum via stack-allocated Cholesky decomposition.
-- **Precise 1D Extremum Search (`find_min` / `find_max`)**: Locate global minima and maxima on `[start, end]` via a coarse grid search followed by derivative-free **Brent's method** refinement (parabolic interpolation with golden-section fallback).
-- **Panic-Free Error Handling**: All validation and statistical errors implement `Display` and `std::error::Error` (`ProblemError`, `WeightError`, `StatsError`, and unified `FitError`).
+- **Zero-Cost Weighting (WLS)**: Uses a typestate strategy (`Unweighted`, `Weighted`, and `RelativeWeighted`). `Unweighted` is a Zero-Sized Type (0 bytes) whose scaling methods compile away completely—no branches or redundant multiplications in the solver hot loop.
+- **Stack-Allocated Parameter Bounds & Fixing (`[ParamBound; N]`)**: Enforce one-sided bounds (`Lower`, `Upper`), intervals (`Interval(min, max)`), or freeze parameters (`Fixed`, `FixedAt(val)`) with zero heap allocation. Unconstrained fits use a 0-byte `Unbounded` ZST.
+- **Ad-Hoc Closure or Struct Models**: Define quick models inline via `GenericFitProblem::from_fn` (`FnModel`), or implement `FitModel<X, N>` with optional analytical `jacobian_row` overrides.
+- **Rich Fit Statistics & Error Propagation**: Compute the covariance matrix **C**, normalized correlation matrix **R**, 1σ parameter errors, confidence bands (`predict_with_uncertainty`), full-covariance Gaussian error propagation (`propagate`), and pull residuals (`pulls`).
+- **Precise 1D Brent Analysis (`X = f64`)**: Locate global extrema (`find_min` / `find_max`), root/threshold crossings (`find_level` / `find_all_levels`), and peak **FWHM** (`find_fwhm`) via grid bracketing + derivative-free **Brent's method**.
+- **Panic-Free Error Handling**: All validation and statistical errors implement `Display` and `std::error::Error` (`ProblemError`, `WeightError`, `BoundError`, `StatsError`, and unified `FitError`).
 
 ## Installation
 
@@ -26,7 +27,7 @@ Add `chifit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chifit = "0.3"
+chifit = "0.4"
 ```
 
 ## Quick Start
@@ -79,6 +80,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, (&val, &err)) in result.params().iter().zip(stats.std_errors.iter()).enumerate() {
         println!("p[{i}] = {val:.4} ± {err:.4}");
+    }
+    Ok(())
+}
+```
+
+### 3. Quick Closure Models & Parameter Bounds (`from_fn` + `ParamBound`)
+
+For rapid prototyping without defining a model `struct`, pass a closure to `GenericFitProblem::from_fn` and attach stack-allocated bounds or fixed parameters via `with_bounds([ParamBound; N])`:
+
+```rust
+use chifit::nalgebra::DVector;
+use chifit::{FitError, GenericFitProblem, LevenbergMarquardt, ParamBound};
+
+fn fit_bounded_decay() -> Result<(), FitError> {
+    let t = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let y = DVector::from_vec(vec![102.0, 63.0, 41.0, 28.0, 21.0, 17.0]);
+
+    // Types of `t` (&f64) and `p` (&SVector<f64, 3>) are inferred automatically:
+    let problem = GenericFitProblem::from_fn(t, y, [80.0, 0.5, 0.0], |t, p| {
+        p[0] * (-p[1] * t).exp() + p[2]
+    })?
+    .with_bounds([
+        ParamBound::Lower(0.0),         // N0 >= 0
+        ParamBound::Interval(0.0, 5.0), // 0 <= lambda <= 5
+        ParamBound::FixedAt(12.0),      // freeze calibrated background B = 12.0
+    ])?;
+
+    let (result, _report) = LevenbergMarquardt::new().minimize(problem);
+    let stats = result.fit_statistics()?; // dof = 6 - 2 free params = 4, std_errors[2] == 0.0
+
+    // Full-covariance Gaussian error propagation for half-life t_1/2 = ln(2) / lambda:
+    if let Some((half_life, err)) = result.propagate(&stats, |p| std::f64::consts::LN_2 / p[1]) {
+        println!("t_1/2 = {half_life:.3} ± {err:.3}");
     }
     Ok(())
 }
@@ -236,27 +270,37 @@ xₘ₋₁  │ 1/xₘ₋₁⁴    xₘ₋₁      1      Eₘ₋₁   A·Eₘ�
 
 Notice that columns **0–2** do not depend on `R`, `m`, or `c` at all (the model is *linear* in these parameters), whereas columns **3–5** depend on `A`, `μ`, and `σ` (the *non-linear* Gaussian part that requires iterative Levenberg-Marquardt steps).
 
-## Covariance & Uncertainty Scaling
+## Covariance, Correlation, Confidence Bands & Error Propagation
 
-`fit_statistics()` computes the covariance matrix as **C** = s<sup>2</sup> · (J<sup>T</sup>J)<sup>-1</sup>:
+`fit_statistics()` computes the covariance matrix in physical parameter space as **C** = s<sup>2</sup> · (J<sup>T</sup>J)<sup>-1</sup> (automatically restricted to the free-parameter subspace when `ParamBound::Fixed` / `FixedAt` are active):
 
-| Mode | Scaling Factor s<sup>2</sup> | Interpretation |
-| :--- | :--- | :--- |
-| `Unweighted` | ‖**r**‖<sup>2</sup> / dof | Noise variance is estimated from the residuals. |
-| `Weighted` | `1.0` | Assumes `sigma_y` represents true absolute measurement errors. |
-
-> **Tip:** If your `sigma_y` values are only *relative* weights, multiply `stats.covariance` by `stats.reduced_chi_squared` (and `stats.std_errors` by `stats.reduced_chi_squared.sqrt()`).
-
-## Finding 1D Extrema (`find_min` & `find_max`)
-
-> **Scope (`X = f64` only):** `find_min` and `find_max` are implemented exclusively for **1D scalar models** (`GenericFitProblem<M, f64, W, N>`). Because both grid sampling over `[start, end]` and Brent's 1D bracketed refinement require a continuous scalar domain, these methods are intentionally unavailable at compile time for multi-channel (`enum`), multi-dimensional (`(f64, f64)`), or global-fit input types `X != f64`.
-
-### `find_min` vs. `find_max`
-
-| Method | Objective on `[start, end]` | Typical Use Cases | Return Value |
+| Mode | Constructor | Scaling Factor s<sup>2</sup> | Interpretation |
 | :--- | :--- | :--- | :--- |
-| `find_min(start, end, steps)` | Minimizes `f(x)` | Optimal transmission window (minimum attenuation), deepest trough of a damped oscillation, energy minimum | `Option<(x_min, y_min)>` |
-| `find_max(start, end, steps)` | Maximizes `f(x)` *(internally minimizes `-f(x)` and restores the sign of `y`)* | Absorption/emission peak center & height, resonance peak, highest crest of an oscillation | `Option<(x_max, y_max)>` |
+| `Unweighted` | `GenericFitProblem::new` | ‖**r**‖<sup>2</sup> / dof | Noise variance is estimated from the residuals. |
+| `Weighted` | `.with_uncertainties(&sigma_y)` | `1.0` | `sigma_y` represents true absolute measurement errors. |
+| `RelativeWeighted` | `.with_relative_uncertainties(&w)` | ‖**r**‖<sup>2</sup> / dof | `w` represents relative uncertainty ratios with unknown global scale. |
+
+Additional diagnostic and uncertainty helpers:
+
+- **`stats.correlation()`**: Returns the normalized `N × N` correlation matrix **R** ∈ `[-1, 1]` (`0.0` for fixed parameters).
+- **`stats.chi_squared()`**: Returns total χ<sup>2</sup> = `reduced_chi_squared * dof`.
+- **`result.predict_with_uncertainty(&x, &stats)`**: Evaluates `(f(x), σ_f(x))` with `σ_f(x) = sqrt(g(x)ᵀ C g(x))` for plotting ±1σ / ±2σ confidence bands across 1D, 2D, or multi-channel domains.
+- **`result.propagate(&stats, |p| ...)`**: Propagates the full covariance matrix (including off-diagonal terms) through arbitrary derived physical formulas via central finite differences.
+- **`result.pulls()` / `result.unweighted_residuals()`**: Returns `(yᵢ - f(xᵢ, p)) / σᵢ` (on `Weighted` and `RelativeWeighted`) or raw residuals `yᵢ - f(xᵢ, p)`.
+
+## 1D Curve Analysis: Extrema, Level Crossings & FWHM (`X = f64`)
+
+> **Scope (`X = f64` only):** All 1D Brent search methods are implemented exclusively for **1D scalar models** (`GenericFitProblem<M, f64, W, N, C>`). Because grid bracketing over `[start, end]` and Brent's 1D refinement require a continuous scalar domain, these methods are intentionally unavailable at compile time for multi-channel (`enum`), multi-dimensional (`(f64, f64)`), or global-fit input types `X != f64`.
+
+### Available 1D Methods
+
+| Method | Algorithm on `[start, end]` | Typical Use Cases | Return Value |
+| :--- | :--- | :--- | :--- |
+| `find_min(start, end, steps)` | Grid search + Brent minimization | Optimal transmission window, deepest trough, energy minimum | `Option<(x_min, y_min)>` |
+| `find_max(start, end, steps)` | Grid search + Brent maximization | Peak center & height, resonance crest | `Option<(x_max, y_max)>` |
+| `find_level(target_y, start, end, steps)` | Grid sign-change + Brent-Dekker root finding | First threshold crossing, zero crossing (`target_y = 0.0`), `-3 dB` cutoff | `Option<f64>` |
+| `find_all_levels(target_y, start, end, steps)` | Multi-bracket + Brent-Dekker root finding | All roots of an oscillation, passband boundaries | `Vec<f64>` |
+| `find_fwhm(start, end, steps, baseline)` | `find_max` + outward flank search + Brent-Dekker | Full Width at Half Maximum (FWHM) of symmetric or asymmetric peaks | `Option<Fwhm>` |
 
 ### How the Two-Phase Search Works
 
@@ -301,14 +345,17 @@ cargo run --example impedance_eis
 
 # 7-parameter 2D rotated Gaussian surface fit (weighted, analytical Jacobian, 3D + heatmaps + slices)
 cargo run --example gaussian_2d
+
+# 5-parameter resonance spectroscopy showcase (FnModel closure, bounds + fixed offset, RelativeWeighted, FWHM, ±2σ band & pulls)
+cargo run --example spectroscopy_bounds_fwhm
 ```
 
 ## Architectural Scope
 
-While `chifit` supports arbitrary input domains (`X`), dense multi-channel models, and global fits, keep the following design boundaries in mind:
+While `chifit` supports arbitrary input domains (`X`), dense multi-channel models, parameter bounds, and global fits, keep the following design boundaries in mind:
 
 - **Dense Jacobian representation**: `chifit` stores **J** as a dense `nalgebra::OMatrix`. This is fast for typical curve-fitting and multi-channel problems (tens to hundreds of parameters), but not suited for large-scale sparse problems such as bundle adjustment or SLAM with thousands of variables.
-- **Unconstrained optimization**: Parameters are unconstrained during optimization. Positivity or interval bounds (such as `σ > 0` or `R ≥ 0`) can be enforced via smooth reparameterization inside `eval` (for example, optimizing `ln(σ)` and computing `p[j].exp()`).
+- **Box bounds & parameter fixing**: `with_bounds([ParamBound; N])` supports independent per-parameter bounds (`Lower`, `Upper`, `Interval`) and parameter freezing (`Fixed`, `FixedAt`) via smooth internal coordinate transformations. General non-linear inequality couplings across multiple parameters (e.g., `p[0] + p[1] <= 1`) are out of scope.
 
 ## License
 

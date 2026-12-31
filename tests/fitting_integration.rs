@@ -2,8 +2,8 @@
 
 use chifit::nalgebra::{DVector, SMatrix, SVector};
 use chifit::{
-    FitError, FitModel, GenericFitProblem, LevenbergMarquardt, ProblemError, StatsError,
-    WeightError,
+    BoundError, FitError, FitModel, GenericFitProblem, LevenbergMarquardt, ParamBound,
+    ProblemError, StatsError, WeightError,
 };
 
 /// Lineares Modell `y = m * x + b` mit analytischer Jacobi-Matrix.
@@ -493,5 +493,189 @@ fn optical_fiber_fit_with_brent_find_min_and_find_max() -> Result<(), FitError> 
     assert!(deriv_max.abs() < 1e-5, "deriv at max = {deriv_max}");
     assert!((peak_x - 1.38).abs() < 1e-2);
     assert!((peak_y - result.predict(&peak_x)).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn correlation_confidence_bands_and_error_propagation_match_analytical_formulas()
+-> Result<(), FitError> {
+    let x = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let noise = [0.2, -0.15, 0.3, -0.25, 0.1, -0.2];
+    let y: Vec<f64> = x
+        .iter()
+        .zip(noise.iter())
+        .map(|(&xi, &n)| 2.5 * xi - 1.0 + n)
+        .collect();
+
+    let problem = GenericFitProblem::new(LinearModel, x, DVector::from_vec(y), [0.0, 0.0])?;
+    let (res, report) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(problem);
+    assert!(report.termination.was_successful());
+
+    let stats = res.fit_statistics()?;
+    let c = stats.covariance;
+
+    // 1. Korrelationsmatrix prüfen: R_00 = R_11 = 1, R_01 = C_01 / (s_0 * s_1) < 0
+    let corr = stats.correlation();
+    assert!((corr[(0, 0)] - 1.0).abs() < 1e-12);
+    assert!((corr[(1, 1)] - 1.0).abs() < 1e-12);
+    assert!((corr[(0, 1)] - corr[(1, 0)]).abs() < 1e-15);
+    let expected_r01 = c[(0, 1)] / (stats.std_errors[0] * stats.std_errors[1]);
+    assert!((corr[(0, 1)] - expected_r01).abs() < 1e-12);
+    assert!(corr[(0, 1)] < -0.5); // Steigung und Achsenabschnitt sind bei x >= 0 negativ korreliert
+
+    // 2. 1-Sigma-Konfidenzband für y(x0) = m*x0 + b:
+    //    Var(y(x0)) = x0^2 * C_00 + 2*x0 * C_01 + C_11
+    for &x0 in &[-1.5, 0.0, 2.5, 7.0] {
+        let (y_pred, sigma_pred) = res
+            .predict_with_uncertainty(&x0, &stats)
+            .expect("finite confidence band prediction");
+        let expected_var = x0 * x0 * c[(0, 0)] + 2.0 * x0 * c[(0, 1)] + c[(1, 1)];
+        assert!((y_pred - res.predict(&x0)).abs() < 1e-15);
+        assert!((sigma_pred - expected_var.sqrt()).abs() < 1e-11);
+    }
+
+    // 3. Gaußsche Fehlerfortpflanzung inkl. Nebendiagonal-Kovarianz für Nullstelle x_root = -b / m:
+    //    dg/dm = b / m^2, dg/db = -1 / m
+    let m = res.params()[0];
+    let b = res.params()[1];
+    let (x_root, x_root_err) = res
+        .propagate(&stats, |p| -p[1] / p[0])
+        .expect("propagated x-intercept");
+    let g_m = b / (m * m);
+    let g_b = -1.0 / m;
+    let expected_root_var = g_m * g_m * c[(0, 0)] + 2.0 * g_m * g_b * c[(0, 1)] + g_b * g_b * c[(1, 1)];
+    assert!((x_root - (-b / m)).abs() < 1e-14);
+    assert!((x_root_err - expected_root_var.sqrt()).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn relative_weighted_is_scale_invariant_and_pulls_match_chi_squared() -> Result<(), FitError> {
+    let x = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let y = DVector::from_vec(vec![1.1, 2.9, 5.2, 6.8, 9.1, 10.9]);
+    let base_weights = DVector::from_vec(vec![1.0, 1.0, 2.0, 2.0, 0.5, 0.5]);
+    let scaled_weights = &base_weights * 37.5; // Beliebiger unbekannter Skalenfaktor
+
+    let p1 = GenericFitProblem::new(LinearModel, x.clone(), y.clone(), [1.0, 0.0])?
+        .with_relative_uncertainties(&base_weights)?;
+    let p2 = GenericFitProblem::new(LinearModel, x, y, [1.0, 0.0])?
+        .with_relative_uncertainties(&scaled_weights)?;
+
+    let (res1, rep1) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(p1);
+    let (res2, rep2) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(p2);
+    assert!(rep1.termination.was_successful());
+    assert!(rep2.termination.was_successful());
+
+    let stats1 = res1.fit_statistics()?;
+    let stats2 = res2.fit_statistics()?;
+
+    // Parameter UND geschätzte Kovarianzmatrix sind bei relativen Gewichten skaleninvariant!
+    for j in 0..2 {
+        assert!((res1.params()[j] - res2.params()[j]).abs() < 1e-11);
+        assert!((stats1.std_errors[j] - stats2.std_errors[j]).abs() < 1e-11);
+    }
+
+    let pulls = res1.pulls().expect("finite pulls");
+    assert!((pulls.norm_squared() - stats1.chi_squared()).abs() < 1e-11);
+
+    let raw_res = res1.unweighted_residuals().expect("finite residuals");
+    assert_eq!(raw_res.len(), 6);
+    assert!((pulls[4] - raw_res[4] / base_weights[4]).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn parameter_bounds_and_fixed_parameters_enforce_physical_constraints() -> Result<(), FitError> {
+    // Daten aus y = 2.0 * x - 0.8 -> unbeschränkter Fit liefert negativen Achsenabschnitt b ≈ -0.8.
+    // Mit Schranke b >= 0.0 muss b am physikalischen Rand 0.0 landen.
+    let x = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    let y: Vec<f64> = x.iter().map(|&xi| 2.0 * xi - 0.8).collect();
+
+    let bounded = GenericFitProblem::new(LinearModel, x.clone(), DVector::from_vec(y.clone()), [1.0, 0.0])?
+        .with_bounds([ParamBound::Lower(0.0), ParamBound::Lower(0.0)])?;
+    let (res, rep) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(bounded);
+    assert!(rep.termination.was_successful());
+    assert!(res.params()[1] >= 0.0);
+    assert!(res.params()[1] < 1e-6, "expected b ≈ 0, got {}", res.params()[1]);
+    // Beste Gerade durch den Ursprung: m = sum(x*y) / sum(x^2) = (1.2 + 6.4 + 15.6 + 28.8 + 46.0) / 55 = 98 / 55
+    assert!((res.params()[0] - (98.0 / 55.0)).abs() < 1e-6);
+
+    // Domänensensitives Modell mit sqrt(p[0]) und Startwert exakt auf der Grenze p[0] = 0.0:
+    // Weder Solver-Schritte noch numerische Finite Differenzen dürfen p[0] < 0 auswerten.
+    let sqrt_x = vec![1.0, 2.0, 3.0, 4.0];
+    let sqrt_y = DVector::from_vec(vec![4.0, 7.0, 10.0, 13.0]); // sqrt(9) * x + 1 = 3*x + 1
+    let sigma = DVector::from_element(4, 0.1);
+    let sqrt_prob =
+        GenericFitProblem::from_fn(sqrt_x, sqrt_y, [0.0, 0.5], |&xi, p| p[0].sqrt() * xi + p[1])?
+            .with_bounds([ParamBound::Lower(0.0), ParamBound::Interval(-5.0, 5.0)])?
+            .with_uncertainties(&sigma)?;
+
+    let (sqrt_res, sqrt_rep) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(sqrt_prob);
+    assert!(sqrt_rep.termination.was_successful());
+    assert!((sqrt_res.params()[0] - 9.0).abs() < 1e-5);
+    assert!((sqrt_res.params()[1] - 1.0).abs() < 1e-5);
+
+    // Fehlerweitergabe von BoundError in FitError via `?`
+    let bad_bound: Result<_, FitError> = (|| {
+        let p = GenericFitProblem::new(LinearModel, x, DVector::from_vec(y), [1.0, -2.0])?
+            .with_bounds([ParamBound::Free, ParamBound::Lower(0.0)])?;
+        Ok(p)
+    })();
+    assert_eq!(
+        bad_bound.err(),
+        Some(FitError::Bound(BoundError::InitialGuessOutOfBounds {
+            index: 1
+        }))
+    );
+    Ok(())
+}
+
+#[test]
+fn fn_model_and_brent_find_level_and_fwhm_on_gaussian_peak() -> Result<(), FitError> {
+    let amp = 5.0_f64;
+    let mu = 1.38_f64;
+    let sigma = 0.06_f64;
+    let bg = 0.45_f64;
+
+    let x_vals: Vec<f64> = (0..80).map(|i| 1.0 + i as f64 * 0.01).collect();
+    let y_vals: Vec<f64> = x_vals
+        .iter()
+        .map(|&x| amp * (-0.5 * ((x - mu) / sigma).powi(2)).exp() + bg)
+        .collect();
+
+    let problem = GenericFitProblem::from_fn(
+        x_vals,
+        DVector::from_vec(y_vals),
+        [3.0, 1.35, 0.1, 0.0],
+        |&x, p| p[0] * (-0.5 * ((x - p[1]) / p[2]).powi(2)).exp() + p[3],
+    )?
+    .with_bounds([
+        ParamBound::Lower(0.0),
+        ParamBound::Interval(1.1, 1.7),
+        ParamBound::Lower(1e-4),
+        ParamBound::FixedAt(bg),
+    ])?;
+
+    let (result, report) = LevenbergMarquardt::new().with_xtol(1e-12).minimize(problem);
+    assert!(report.termination.was_successful());
+
+    let stats = result.fit_statistics()?;
+    assert_eq!(stats.dof, 80 - 3); // 1 Parameter (bg) fixiert -> 3 freie Parameter
+    assert_eq!(stats.std_errors[3], 0.0);
+
+    // Exakte Gauß-FWHM: 2 * sqrt(2 * ln(2)) * sigma
+    let fwhm = result
+        .find_fwhm(1.0, 1.79, 80, bg)
+        .expect("Gaussian peak FWHM");
+    let expected_fwhm = 2.0 * (2.0 * std::f64::consts::LN_2).sqrt() * sigma;
+    assert!((fwhm.width - expected_fwhm).abs() < 1e-7);
+    assert!((fwhm.peak_x - mu).abs() < 1e-7);
+
+    // Beide Schnittpunkte auf halber Höhe auch per find_all_levels prüfen
+    let crossings = result.find_all_levels(fwhm.half_max, 1.0, 1.79, 80);
+    assert_eq!(crossings.len(), 2);
+    assert!((crossings[0] - fwhm.x_left).abs() < 1e-11);
+    assert!((crossings[1] - fwhm.x_right).abs() < 1e-11);
+    assert!((result.find_level(fwhm.half_max, 1.0, 1.79, 80).unwrap() - fwhm.x_left).abs() < 1e-11);
     Ok(())
 }

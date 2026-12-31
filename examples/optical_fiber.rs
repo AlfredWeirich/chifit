@@ -1,14 +1,15 @@
 //! Example 1: Glasfaser-Dämpfungsmodell (ungewichtet / Zero-Cost `Unweighted`).
 //!
-//! Demonstriert ein 6-Parameter-Modell mit analytischer Jacobi-Matrix sowie die
-//! präzise Bestimmung des optimalen Transmissionsfensters (`find_min`) und des
-//! OH-Absorptionspeaks (`find_max`) per Grid-Search + Brent-Verfeinerung.
+//! Demonstriert ein 6-Parameter-Modell mit analytischer Jacobi-Matrix, physikalischen
+//! Parameter-Schranken (`ParamBound`, z. B. `sigma > 0`) sowie präziser 1D-Brent-Analyse:
+//! Transmissionsfenster (`find_min`), OH-Absorptionspeak (`find_max`), Halbwertsbreite
+//! (`find_fwhm`) und Low-Loss-Bandgrenzen (`find_all_levels`).
 //!
 //! Ausführen mit: `cargo run --example optical_fiber`
 
 use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
 use chifit::nalgebra::{DVector, SVector};
-use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
+use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt, ParamBound};
 
 /// 6-Parameter-Dämpfungsmodell: Rayleigh-Streuung + Linear + Gauß-OH-Peak.
 /// Parameter: `[R, m, c, A, mu, sigma]`
@@ -65,13 +66,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    // 2. Ungewichtetes Problem erstellen (`W = Unweighted`, 0 Bytes Overhead)
+    // 2. Ungewichtetes Problem mit physikalischen Schranken (`sigma > 0`, `A >= 0`, `R >= 0`)
     let problem = GenericFitProblem::new(
         OpticalFiberModel,
         x_vals,
         DVector::from_vec(y_vals),
         [0.5, 0.5, 0.0, 1.0, 1.4, 0.1],
-    )?;
+    )?
+    .with_bounds([
+        ParamBound::Lower(0.0),         // Rayleigh R >= 0
+        ParamBound::Free,               // Steigung m
+        ParamBound::Free,               // Offset c
+        ParamBound::Lower(0.0),         // Peak-Amplitude A >= 0
+        ParamBound::Interval(1.1, 1.7), // OH-Peak im Bereich [1.1, 1.7] µm
+        ParamBound::Lower(1e-4),        // Peak-Breite sigma > 0 (verhindert Vorzeichen-Flip)
+    ])?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
@@ -109,6 +118,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some((peak_x, peak_y)) = result.find_max(1.2, 1.5, 100) {
         println!("OH Peak Maximum:     {:.6} µm ({:.4} dB)", peak_x, peak_y);
+        // Untergrund ohne OH-Peak an der Stelle peak_x als lokale Basislinie für die FWHM:
+        let p = result.params();
+        let bg_at_peak = p[0] / peak_x.powi(4) + p[1] * peak_x + p[2];
+        if let Some(fwhm) = result.find_fwhm(1.2, 1.55, 120, bg_at_peak) {
+            println!(
+                "OH Peak FWHM:        {:.6} µm ([{:.4}, {:.4}] µm)",
+                fwhm.width, fwhm.x_left, fwhm.x_right
+            );
+        }
+    }
+    let crossings = result.find_all_levels(3.0, 0.8, 2.0, 200);
+    if !crossings.is_empty() {
+        println!("3.0-dB Crossings (µm): {:?}", crossings);
     }
 
     // 5. Plot mit cartesius

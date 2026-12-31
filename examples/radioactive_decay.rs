@@ -2,16 +2,17 @@
 //!
 //! Modell: `N(t) = N0 * exp(-lambda * t) + B`
 //! - Nutzt die **automatische numerische Jacobi-Matrix** aus `FitModel`.
-//! - Nutzt **Weighted Least Squares** mit Poisson-Zählunsicherheit `sigma_i = sqrt(N_i)`
+//! - Nutzt **Weighted Least Squares** mit Poisson-Zählunsicherheit `sigma_i = sqrt(N_i)`,
+//!   physikalischen Nicht-Negativitäts-Schranken (`[ParamBound::Lower(0.0); 3]`)
 //!   sowie einem bewusst gestörten Messpunkt (Ausreißer mit großem `sigma_i`).
-//! - Liest nach dem Fit die gespeicherten Daten und Unsicherheiten via `result.x()`,
-//!   `result.y()` und `result.inv_sigmas()` ohne `.clone()` für Diagnose und Plot aus.
+//! - Bestimmt Halbwertszeit und Gesamtzerfälle inkl. voller Kovarianz-Fehlerfortpflanzung
+//!   (`result.propagate`) und diagnostiziert Ausreißer über `result.pulls()`.
 //!
 //! Ausführen mit: `cargo run --example radioactive_decay`
 
 use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
 use chifit::nalgebra::{DVector, SVector};
-use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
+use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt, ParamBound};
 
 /// 3-Parameter-Zerfallsmodell: `N(t) = N0 * exp(-lambda * t) + B`
 ///
@@ -76,7 +77,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DVector::from_vec(counts),
         [800.0, 0.05, 10.0], // Grobe Startschätzung
     )?
-    .with_uncertainties(&DVector::from_vec(sigmas))?;
+    .with_uncertainties(&DVector::from_vec(sigmas))?
+    .with_bounds([ParamBound::Lower(0.0); 3])?;
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-10)
@@ -112,29 +114,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         p[2], stats.std_errors[2], true_bg
     );
 
-    // Gaußsche Fehlerfortpflanzung für t_1/2 = ln(2) / lambda:
-    // sigma(t_1/2) = t_1/2 * (sigma(lambda) / lambda)
-    let half_life = std::f64::consts::LN_2 / p[1];
-    let half_life_err = half_life * (stats.std_errors[1] / p[1]);
-    println!(
-        "\nHalbwertszeit t_1/2 : {:8.3} ± {:6.3} min (Erwartet: 10.000 min)",
-        half_life, half_life_err
-    );
+    // Gaußsche Fehlerfortpflanzung inkl. Nebendiagonal-Kovarianz via `result.propagate`:
+    if let Some((half_life, half_life_err)) =
+        result.propagate(&stats, |v| std::f64::consts::LN_2 / v[1])
+    {
+        println!(
+            "\nHalbwertszeit t_1/2 : {:8.3} ± {:6.3} min (Erwartet: 10.000 min)",
+            half_life, half_life_err
+        );
+    }
+    if let Some((total_decays, total_err)) = result.propagate(&stats, |v| v[0] / v[1]) {
+        let corr = stats.correlation();
+        println!(
+            "Gesamtzerfälle N0/λ : {:8.1} ± {:6.1}     (R(N0, λ) = {:+.3})",
+            total_decays,
+            total_err,
+            corr[(0, 1)]
+        );
+    }
 
     // --------------------------------------------------------
-    // 4. Anwendung von `result.inv_sigmas()`: Ausreißer & Pull-Residuen prüfen
+    // 4. Anwendung von `result.pulls()`: Ausreißer & Pull-Residuen prüfen
     // --------------------------------------------------------
     println!("\n--- Punkte mit hoher Unsicherheit (sigma > 50) ---");
-    for ((&t, &y), &inv_s) in result
+    let pulls = result.pulls().ok_or("Pulls nicht endlich")?;
+    for (((&t, &y), &inv_s), &pull) in result
         .x()
         .iter()
         .zip(result.y().iter())
         .zip(result.inv_sigmas().iter())
+        .zip(pulls.iter())
     {
         let sigma = 1.0 / inv_s;
         if sigma > 50.0 {
-            // Gewichtetes Residuum (Pull): (y - y_fit) / sigma = (y - y_fit) * inv_s
-            let pull = (y - result.predict(&t)) * inv_s;
             println!(
                 "t = {:4.1} min: y = {:7.1} ± {:5.1} (Pull = {:+.2} sigma)",
                 t, y, sigma, pull

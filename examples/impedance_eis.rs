@@ -5,7 +5,7 @@
 
 use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
 use chifit::nalgebra::{DVector, SVector};
-use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt};
+use chifit::{FitModel, GenericFitProblem, LevenbergMarquardt, ParamBound};
 use std::f64::consts::PI;
 
 /// Eigener Eingabetyp `X`: Kodiert den Messkanal (Real- oder Imaginärteil)
@@ -149,7 +149,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DVector::from_vec(y_data),
         initial_guess,
     )?
-    .with_uncertainties(&DVector::from_vec(sigma_data))?;
+    .with_uncertainties(&DVector::from_vec(sigma_data))?
+    .with_bounds([ParamBound::Lower(0.0); 3])?; // R_s, R_p, C >= 0
 
     let (result, report) = LevenbergMarquardt::new()
         .with_xtol(1e-12)
@@ -185,6 +186,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.std_errors[2] * 1e6,
         true_cap * 1e6
     );
+
+    // Abgeleitete Relaxationszeit tau = R_p * C und Scheitelfrequenz f_c = 1 / (2*pi*R_p*C)
+    // unter Berücksichtigung der Kovarianz C(R_p, C):
+    let corr = stats.correlation();
+    println!("\nKorrelation R(R_p, C) = {:+.3}", corr[(1, 2)]);
+    if let Some((tau_us, tau_err_us)) = result.propagate(&stats, |v| v[1] * v[2] * 1e6) {
+        println!(
+            "Zeitkonstante τ = R_p·C : {:7.2} ± {:5.2} µs  (Erwartet: {:.2} µs)",
+            tau_us,
+            tau_err_us,
+            true_rp * true_cap * 1e6
+        );
+    }
+    if let Some((fc, fc_err)) = result.propagate(&stats, |v| 1.0 / (2.0 * PI * v[1] * v[2])) {
+        println!(
+            "Scheitelfrequenz f_c    : {:7.1} ± {:5.1} Hz  (Erwartet: {:.1} Hz)",
+            fc,
+            fc_err,
+            1.0 / (2.0 * PI * true_rp * true_cap)
+        );
+    }
 
     // --------------------------------------------------------
     // 4. Nyquist-Diagramm (Re(Z) vs. -Im(Z)) mit cartesius plotten
