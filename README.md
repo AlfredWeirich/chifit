@@ -2,6 +2,7 @@
 
 ![Optical Fiber Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/master/assets/Optical.png)
 ![Gauss 2D Fit](https://raw.githubusercontent.com/AlfredWeirich/chifit/master/assets/Gauss_2D.png)
+<sub><em>(pictures generated with Cartesius)</em></sub>
 
 [![Crates.io](https://img.shields.io/crates/v/chifit.svg)](https://crates.io/crates/chifit)
 [![Docs.rs](https://docs.rs/chifit/badge.svg)](https://docs.rs/chifit)
